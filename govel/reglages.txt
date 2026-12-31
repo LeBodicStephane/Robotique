@@ -1,0 +1,4 @@
+BOUCLES = ['menage', 'garde']
+J = charge(SOURCE_JEU, 'govel', BOUCLES)
+J.demarre(8000)
+J._charge = charge

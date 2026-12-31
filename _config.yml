@@ -1,0 +1,2 @@
+# Secours si .nojekyll manque : GitHub doit garder le dossier _moteur
+include: ["_moteur"]

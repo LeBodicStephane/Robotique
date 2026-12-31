@@ -1,0 +1,1202 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+NIJAL — école de drones FPV virtuels (programmation en blocs, courses, spectacles)
+Un seul fichier : ouvrir dans Thonny puis F5. Rien à installer.
+Élèves : http://IP-du-prof:8765     TNI : /tni     Professeur : /prof
+"""
+import base64, gzip, json, os, random, socket, sys, threading, time, webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+PORT = 8765
+DEMO = False
+BUY_URL = ''   # adresse de la page itch.io de la version complète (affichée dans la démo)
+DEMO_ELEVES = 2
+PIN = '%04d' % random.randint(0, 9999)
+HERE = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
+SAVE_FILE = os.path.join(HERE, 'nijal_sauvegarde.json')
+ASSETS = {}  # rempli à la construction du fichier
+
+LOCK = threading.RLock()
+COLORS = ['#ff8a1e', '#24e6ff', '#ff4fd0', '#2bff7a', '#ffe433', '#b455ff', '#ff5470', '#5aa0ff',
+          '#9dff3b', '#ff9ad5', '#00ffc8', '#ffc46b', '#c9a6ff', '#7dd8ff']
+POINTS = [25, 18, 15, 12, 10, 8, 6, 4, 3, 2]
+
+DB = {'students': {}, 'records': {}, 'champ': {}}
+DIRTY = False
+LIVE = {}      # clé élève -> état en direct
+TOKENS = {}    # jeton -> clé élève
+CTL = {'freeze': False, 'unlockAll': False, 'noExamples': False, 'only': None, 'msg': None, 'force': None, 'salons': True, 'showSimple': False, 'noFly': False}
+SHOW_MAX_N = 8 if DEMO else 50
+SHOW = {'n': 16, 'duration': 45, 'storyboard': '', 'id': 0, 'phase': 'idle', 'startAt': 0, 'drones': [], 'mode': 'troupe', 'queue': [], 'total': 45, 'force': False, 'who': None}
+RACE = None
+COMP = {'id': 0, 'phase': 'idle', 'duration': 30, 'levels': [1, 2], 'hints': False, 'startAt': 0, 'endAt': 0, 'scores': {}, 'feed': []}
+SALONS = {}
+TV = {'view': 'auto', 'focus': None, 'salon': None}
+WATCH = {'key': None, 'until': 0, 'wall': 0}
+SEQ = [int(time.time()) % 100000]
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def next_id():
+    SEQ[0] += 1
+    return SEQ[0]
+
+
+def load_db():
+    try:
+        with open(SAVE_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+        for k in DB:
+            DB[k] = data.get(k, DB[k])
+        print('Sauvegarde chargée : %d joueur(s).' % len(DB['students']))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        bad = SAVE_FILE + '.illisible-%d' % int(time.time())
+        try:
+            os.replace(SAVE_FILE, bad)
+        except OSError:
+            pass
+        print('⚠ Sauvegarde illisible (%s). Une copie est gardée : %s' % (e, bad))
+
+
+def save_db():
+    global DIRTY
+    with LOCK:
+        if not DIRTY:
+            return
+        DIRTY = False
+        text = json.dumps(DB, ensure_ascii=False)
+    try:
+        tmp = SAVE_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(text)
+        os.replace(tmp, SAVE_FILE)
+    except OSError as e:
+        DIRTY = True
+        print('⚠ Impossible d’enregistrer :', e)
+
+
+def saver():
+    while True:
+        time.sleep(4)
+        save_db()
+
+
+def online(k, t=None):
+    L = LIVE.get(k)
+    return bool(L) and (t or now_ms()) - L['last'] < 6000
+
+
+def online_keys():
+    t = now_ms()
+    return sorted((k for k in LIVE if online(k, t) and k in DB['students']), key=lambda k: LIVE[k]['order'])
+
+
+def show_program(k):
+    s = DB['students'].get(k, {}).get('save') or {}
+    return (s.get('progs') or {}).get('show')
+
+
+def show_layout():
+    """Qui pilote quel drone : (nombre total, liste des clés pour les drones 1..N)"""
+    keys = online_keys()
+    n = min(SHOW_MAX_N, max(SHOW['n'], len(keys), 1))
+    return n, [keys[i % len(keys)] if keys else None for i in range(n)]
+
+
+def show_info(k=None):
+    n, owners = show_layout()
+    return {'n': n, 'duration': SHOW['duration'], 'storyboard': SHOW['storyboard'], 'phase': SHOW['phase'], 'mode': SHOW['mode'],
+            'nums': [i + 1 for i, o in enumerate(owners) if o == k] or [1]}
+
+
+def student_ctl(k):
+    c = dict(CTL)
+    st = DB['students'].get(k, {})
+    L = LIVE.get(k, {})
+    own = L.get('msg')
+    if own and (not c['msg'] or own['id'] > c['msg']['id']):
+        c['msg'] = own
+    c['wipes'] = st.get('wipes', 0)
+    c['demo'] = DEMO
+    c['buy'] = BUY_URL
+    c['show'] = show_info(k)
+    # sans les trajets des fantômes : ils sont demandés à part (sinon réponses énormes)
+    c['records'] = {i: {'name': r['name'], 't': r['t']} for i, r in DB['records'].items()}
+    comp_tick()
+    c['comp'] = comp_public(k)
+    c['fast'] = (WATCH['key'] == k and WATCH['until'] > now_ms()) or (TV['view'] == 'eleve' and TV['focus'] == k)
+    return c
+
+
+# ---------------------------------------------------------------- compétition de programmation (défis chrono)
+def comp_tick():
+    if COMP['phase'] == 'running' and now_ms() > COMP['endAt']:
+        COMP['phase'] = 'finished'
+
+
+def comp_board():
+    rows = []
+    for k, sc in COMP['scores'].items():
+        rows.append({'key': k, 'name': DB['students'].get(k, {}).get('nom', k), 'color': DB['students'].get(k, {}).get('color', '#fff'),
+                     'pts': sc['pts'], 'n': len(sc['done']), 'last': sc['last'], 'done': sc['done']})
+    rows.sort(key=lambda r: (-r['pts'], r['last']))
+    return rows
+
+
+def comp_public(k=None, full=False):
+    c = {x: COMP[x] for x in ('id', 'phase', 'duration', 'levels', 'hints', 'startAt', 'endAt')}
+    if COMP['phase'] == 'idle':
+        return c
+    board = comp_board()
+    if k is not None:
+        c['rank'] = next((i + 1 for i, r in enumerate(board) if r['key'] == k), None)
+        c['count'] = max(len(board), 1)
+        c['top'] = [[r['name'], r['pts']] for r in board[:3]]
+    else:
+        c['board'] = [{x: r[x] for x in (('name', 'color', 'pts', 'n', 'last', 'done') if full else ('name', 'color', 'pts', 'n', 'last'))} for r in board]
+        c['feed'] = COMP['feed'][-8:]
+    return c
+
+
+def comp_report(k, b):
+    """Le poste élève envoie ses défis réussis : {id du défi: {pts, n (étoiles), at (s depuis le départ)}}"""
+    if not isinstance(b, dict) or b.get('id') != COMP['id'] or COMP['phase'] not in ('running', 'finished'):
+        return
+    if now_ms() > COMP['endAt'] + 5000 or not isinstance(b.get('done'), dict):
+        return
+    sc = COMP['scores'].setdefault(k, {'pts': 0, 'done': {}, 'last': 0})
+    for mid, v in list(b['done'].items())[:40]:
+        if not isinstance(v, dict) or not isinstance(v.get('pts'), (int, float)):
+            continue
+        pts, old = max(0, min(40, int(v['pts']))), sc['done'].get(mid)
+        if old and old['pts'] >= pts:
+            continue
+        at = max(0.0, min(COMP['duration'] * 60.0, float(v.get('at') or 0)))
+        sc['done'][str(mid)[:8]] = {'pts': pts, 'n': max(1, min(3, int(v.get('n') or 1))), 'at': round(at, 1)}
+        sc['last'] = at
+        COMP['feed'].append({'name': DB['students'].get(k, {}).get('nom', k), 'mid': str(mid)[:8], 'n': int(v.get('n') or 1), 'gain': pts - (old['pts'] if old else 0), 'at': round(at)})
+    sc['pts'] = sum(d['pts'] for d in sc['done'].values())
+    COMP['feed'] = COMP['feed'][-30:]
+
+
+# ---------------------------------------------------------------- courses
+# RACE = la course du professeur ; SALONS = les courses créées par les élèves (mode multijoueur)
+EV_KINDS = {'banane', 'tir', 'missile', 'crachin', 'touche', 'parti'}
+SALON_MAX = 8
+CIRCUIT_IDS = ('ovale', 'broceliande', 'port', 'neon', 'montagnes', 'dunes', 'carnac', 'phares', 'grandhuit', 'tempete')
+
+
+def new_race(b, owner=None):
+    return {'id': next_id(), 'phase': 'grid', 'circuit': str(b.get('circuit')) if str(b.get('circuit')) in (CIRCUIT_IDS[:1] if DEMO else CIRCUIT_IDS) else 'ovale',
+            'laps': max(1, min(5 if owner else 9, int(b.get('laps', 3) or 3))), 'mode': str(b.get('mode', 'facile'))[:8],
+            'bots': max(0, min(4 if owner else 6, int(b.get('bots', 0) or 0))), 'botLevel': max(0, min(2, int(b.get('botLevel', 0) or 0))),
+            'brevet': bool(b.get('brevet')) and not owner, 'delire': bool(b.get('delire')) and not DEMO, 'owner': owner,
+            'startAt': 0, 'pilots': {}, 'results': [], 'ev': [], 'evn': 0}
+
+
+def race_of(k):
+    if RACE and k in RACE['pilots']:
+        return RACE
+    for R in SALONS.values():
+        if k in R['pilots']:
+            return R
+    return None
+
+
+def race_add_pilot(R, k):
+    if k not in R['pilots']:
+        if R['brevet'] and not (DB['students'][k].get('save') or {}).get('brevet'):
+            return
+        if R is RACE:  # la course du professeur passe avant les salons
+            for S_ in list(SALONS.values()):
+                salon_remove(S_, k)
+        R['pilots'][k] = {'grid': len(R['pilots']), 'd': None, 'gate': 0, 'finish': None, 'seen': now_ms(), 'fx': None}
+
+
+def salon_remove(R, k):
+    if k not in R['pilots']:
+        return
+    del R['pilots'][k]
+    if not R['pilots']:
+        SALONS.pop(R['id'], None)
+    elif R['owner'] == k:
+        R['owner'] = next(iter(R['pilots']))  # l'organisation passe au pilote suivant
+    if R['phase'] == 'grid':
+        for i, p in enumerate(R['pilots'].values()):
+            p['grid'] = i
+
+
+def race_finish(R):
+    global DIRTY
+    if not R or R['phase'] == 'finished':
+        return
+    R['phase'] = 'finished'
+    R['endAt'] = now_ms()
+    started = R['startAt'] and now_ms() > R['startAt']
+    P = R['pilots']
+    order = sorted((k for k, p in P.items() if p['gate'] > 0 or p['finish'] is not None),
+                   key=lambda k: (0, P[k]['finish']) if P[k]['finish'] is not None else (1, -P[k]['gate']))
+    res = []
+    for i, k in enumerate(order if started else []):
+        pts = 0 if R['owner'] else (POINTS[i] if i < len(POINTS) else 1)  # les salons ne comptent pas au championnat
+        if pts:
+            DB['champ'][k] = DB['champ'].get(k, 0) + pts
+        res.append({'name': DB['students'].get(k, {}).get('nom', k), 'finish': P[k]['finish'], 'gate': P[k]['gate'], 'pts': pts})
+    R['results'] = res
+    DIRTY = True
+
+
+def race_tick(R):
+    if not R or R['phase'] != 'running':
+        return
+    t = now_ms()
+    if t < R['startAt']:
+        return
+    active = [p for p in R['pilots'].values() if t - p['seen'] < 6000]
+    first = R.get('firstFinish')
+    if (active and all(p['finish'] is not None for p in active)) or (first and t - first > 90000) or t - R['startAt'] > 600000 \
+            or (R['owner'] and not active):
+        race_finish(R)
+
+
+def salons_tick():
+    t = now_ms()
+    for R in list(SALONS.values()):
+        for k, p in list(R['pilots'].items()):
+            if t - p['seen'] > 20000 or k not in DB['students']:
+                salon_remove(R, k)
+        race_tick(R)
+        if R['phase'] == 'finished' and t - R.get('endAt', t) > 300000:
+            SALONS.pop(R['id'], None)
+
+
+def race_public(R, me=None, ev_after=None):
+    if not R:
+        return None
+    r = {x: R[x] for x in ('id', 'phase', 'circuit', 'laps', 'mode', 'startAt', 'bots', 'botLevel', 'brevet', 'results', 'delire')}
+    r['salon'] = bool(R['owner'])
+    r['ownerName'] = DB['students'].get(R['owner'], {}).get('nom', '') if R['owner'] else ''
+    pilots = []
+    for k, p in R['pilots'].items():
+        if k == me or p['d'] is None:
+            continue
+        s = DB['students'].get(k, {})
+        pilots.append({'id': k, 'name': s.get('nom', k), 'color': s.get('color', '#24e6ff'), 'd': p['d'],
+                       'gate': p['gate'], 'finish': p['finish'], 'fx': p['fx'], 'skin': LIVE.get(k, {}).get('skin', 'classique')})
+    r['pilots'] = pilots
+    r['names'] = [DB['students'].get(k, {}).get('nom', k) for k in R['pilots']]
+    r['count'] = len(R['pilots'])
+    if me is not None:
+        r['me'] = R['pilots'][me]['grid']
+        r['meKey'] = me
+        r['isOwner'] = R['owner'] == me
+    if R['delire'] and ev_after is not None:
+        r['ev'] = [e for e in R['ev'] if e['n'] > ev_after][:80]
+    return r
+
+
+def race_events(R, k, evs):
+    """Mode délire : chaque poste envoie les objets qu'il lance, le serveur les numérote et les redistribue."""
+    if not R['delire'] or R['phase'] != 'running' or not isinstance(evs, list):
+        return
+    for e in evs[:10]:
+        if not isinstance(e, dict) or e.get('k') not in EV_KINDS:
+            continue
+        e = {a: v for a, v in e.items() if isinstance(v, (int, float, str)) and (not isinstance(v, str) or len(v) <= 200) and a not in ('n', 'by')}
+        R['evn'] += 1
+        e['n'], e['by'] = R['evn'], k
+        R['ev'].append(e)
+    if len(R['ev']) > 600:
+        del R['ev'][:200]
+
+
+def salon_list(k):
+    if RACE or CTL.get('noFly') or not CTL.get('salons', True) or CTL['only'] not in (None, 'fly'):
+        return []
+    return [{'id': R['id'], 'owner': DB['students'].get(R['owner'], {}).get('nom', ''), 'circuit': R['circuit'],
+             'laps': R['laps'], 'n': len(R['pilots']), 'delire': R['delire'], 'bots': R['bots']}
+            for R in SALONS.values() if R['phase'] == 'grid' and len(R['pilots']) < SALON_MAX]
+
+
+def api_salon(b):
+    with LOCK:
+        k = TOKENS.get(str(b.get('tk')))
+        if not k or k not in DB['students']:
+            raise Err('Reconnecte-toi.', 401)
+        c, cur = b.get('cmd'), race_of(k)
+        if c == 'leave':
+            if cur and cur['owner']:
+                salon_remove(cur, k)
+            return {'ok': True}
+        if cur is not None and cur is RACE:
+            raise Err('Tu es inscrit à la course du contrôleur.')
+        if c in ('create', 'join'):
+            if RACE:
+                raise Err('Le contrôleur organise une course : attends son départ !')
+            if CTL.get('noFly') or not CTL.get('salons', True) or CTL['only'] not in (None, 'fly'):
+                raise Err('Le contrôleur a fermé les courses entre joueurs pour le moment.')
+            if c == 'create':
+                if cur:
+                    salon_remove(cur, k)
+                R = new_race(b, owner=k)
+                SALONS[R['id']] = R
+            else:
+                R = SALONS.get(b.get('id'))
+                if not R or R['phase'] != 'grid':
+                    raise Err('Cette course a déjà démarré.')
+                if len(R['pilots']) >= SALON_MAX:
+                    raise Err('Course complète (%d pilotes).' % SALON_MAX)
+                if cur and cur is not R:
+                    salon_remove(cur, k)
+            race_add_pilot(R, k)
+            return {'ok': True}
+        if not cur or cur['owner'] != k:
+            raise Err('Seul l’organisateur de la course peut faire ça.')
+        if c == 'go' and cur['phase'] == 'grid':
+            cur['phase'] = 'running'
+            cur['startAt'] = now_ms() + 6000
+        elif c == 'again' and cur['phase'] == 'finished':
+            R = new_race(cur, owner=k)
+            for kk, p in cur['pilots'].items():
+                if now_ms() - p['seen'] < 6000:
+                    R['pilots'][kk] = {'grid': len(R['pilots']), 'd': None, 'gate': 0, 'finish': None, 'seen': now_ms(), 'fx': None}
+            SALONS.pop(cur['id'], None)
+            SALONS[R['id']] = R
+            if TV.get('salon') == cur['id']:
+                TV['salon'] = R['id']
+        return {'ok': True}
+
+
+# ---------------------------------------------------------------- API élèves
+class Err(Exception):
+    def __init__(self, msg, code=400):
+        self.msg, self.code = msg, code
+
+
+def clean_name(s):
+    return ' '.join(''.join(ch for ch in str(s) if ch.isalnum() or ch in " -_'&+.").split())[:16]
+
+
+def api_login(b):
+    global DIRTY
+    nom, code = clean_name(b.get('nom', '')), str(b.get('code', ''))
+    if not nom or not (len(code) == 4 and code.isdigit()):
+        raise Err('Prénom et code à 4 chiffres obligatoires.')
+    k = nom.lower()
+    with LOCK:
+        s = DB['students'].get(k)
+        if s is None:
+            if len(DB['students']) >= 600:
+                raise Err('Trop de joueurs enregistrés : supprime d’anciens comptes.')
+            s = DB['students'][k] = {'nom': nom, 'code': code, 'save': None, 'color': COLORS[len(DB['students']) % len(COLORS)]}
+            DIRTY = True
+        elif s['code'] == '':
+            s['code'] = code
+            DIRTY = True
+        elif s['code'] != code:
+            raise Err('Le nom « %s » existe déjà avec un autre code.' % s['nom'])
+        if DEMO:
+            actifs = [x for x, v in LIVE.items() if x != k and now_ms() - v.get('last', 0) < 30000]
+            if len(actifs) >= DEMO_ELEVES:
+                raise Err('Version démo : %d élèves en même temps au maximum. La version complète n’a pas de limite.' % DEMO_ELEVES)
+        tk = '%032x' % random.getrandbits(128)
+        for old, key in list(TOKENS.items()):
+            if key == k:
+                del TOKENS[old]
+        TOKENS[tk] = k
+        order = LIVE.get(k, {}).get('order') or next_id()
+        LIVE[k] = {'tele': {}, 'prog': None, 'last': now_ms(), 'order': order, 'msg': None}
+        return {'tk': tk, 'nom': s['nom'], 'save': s['save'], 'color': s['color'], 'ctl': student_ctl(k)}
+
+
+def api_ghost(b):
+    with LOCK:
+        if str(b.get('tk')) not in TOKENS:
+            raise Err('Reconnecte-toi.', 401)
+        return DB['records'].get(str(b.get('circuit'))) or {}
+
+
+def api_sync(b):
+    global DIRTY
+    t = now_ms()
+    with LOCK:
+        k = TOKENS.get(str(b.get('tk')))
+        if not k or k not in DB['students']:
+            raise Err('Reconnecte-toi.', 401)
+        L = LIVE.setdefault(k, {'tele': {}, 'prog': None, 'order': next_id(), 'msg': None})
+        L['last'] = t
+        if isinstance(b.get('tele'), dict):
+            L['tele'] = b['tele']
+        sk = b.get('skin')
+        if isinstance(sk, str) and len(sk) <= 12 and sk.isalpha():
+            L['skin'] = sk
+        if isinstance(b.get('prog'), dict):
+            L['prog'] = b['prog']
+            L['progv'] = next_id()
+        if isinstance(b.get('save'), dict):
+            # on ignore une sauvegarde antérieure à un effacement demandé par le professeur
+            if int(b['save'].get('wipes', 0) or 0) >= DB['students'][k].get('wipes', 0):
+                DB['students'][k]['save'] = b['save']
+                DIRTY = True
+        comp_report(k, b.get('comp'))
+        rec = b.get('record')
+        if isinstance(rec, dict) and isinstance(rec.get('t'), (int, float)) and rec['t'] > 5:
+            cid = str(rec.get('circuit'))[:20]
+            old = DB['records'].get(cid)
+            if not old or rec['t'] < old['t']:
+                DB['records'][cid] = {'name': DB['students'][k]['nom'], 't': rec['t'], 'ghost': (rec.get('ghost') or [])[:4000], 'mode': str(rec.get('mode'))[:10]}
+                DIRTY = True
+        salons_tick()
+        race, R = None, race_of(k)
+        if not R and RACE and RACE['phase'] == 'grid':
+            race_add_pilot(RACE, k)
+            R = race_of(k)
+        if R:
+            p = R['pilots'][k]
+            p['seen'] = t
+            r = b.get('race')
+            if isinstance(r, dict) and r.get('id') == R['id'] and R['phase'] != 'finished':
+                p['d'] = r.get('d')
+                p['gate'] = int(r.get('gate') or 0)
+                p['fx'] = r.get('fx') if isinstance(r.get('fx'), dict) else None
+                if r.get('finish') is not None and p['finish'] is None:
+                    p['finish'] = float(r['finish'])
+                    R.setdefault('firstFinish', t)
+                race_events(R, k, r.get('ev'))
+            race_tick(R)
+            race = race_public(R, k, int(b.get('evAfter') or 0))
+        return {'now': now_ms(), 'ctl': student_ctl(k), 'race': race, 'salons': salon_list(k) if not R else []}
+
+
+# ---------------------------------------------------------------- professeur et TNI
+def roster(full=False, progs_for=()):
+    t = now_ms()
+    out = []
+    for k, s in DB['students'].items():
+        L = LIVE.get(k)
+        on = online(k, t)
+        if not on and not full:
+            continue
+        sv = s.get('save') or {}
+        e = {'key': k, 'nom': s['nom'], 'color': s['color'], 'online': on, 'hasShow': bool(show_program(k)), 'order': (L or {}).get('order', 0),
+             'tele': (L or {}).get('tele') if on else None, 'progv': (L or {}).get('progv', 0),
+             'stars': {m: v.get('n', 0) for m, v in (sv.get('stars') or {}).items()},
+             'tries': sv.get('tries') or {}, 'brevet': bool(sv.get('brevet')), 'scores': sv.get('scores') or {},
+             'champ': DB['champ'].get(k, 0)}
+        if k in progs_for and L:
+            e['prog'] = L.get('prog')
+        out.append(e)
+    out.sort(key=lambda e: e['nom'].lower())
+    return out
+
+
+def tv_race():
+    if RACE:
+        return RACE
+    return SALONS.get(TV.get('salon'))
+
+
+def common_state(ev_after=None):
+    comp_tick()
+    race_tick(RACE)
+    salons_tick()
+    if SHOW['phase'] == 'playing' and now_ms() > SHOW['startAt'] + (SHOW['total'] + 4) * 1000:
+        SHOW['phase'] = 'done'
+    return {'now': now_ms(), 'race': race_public(tv_race(), None, ev_after), 'tv': TV, 'urls': urls(),
+            'show': {x: SHOW[x] for x in ('n', 'duration', 'storyboard', 'id', 'phase', 'startAt', 'mode', 'total')},
+            'showN': show_layout()[0], 'comp': comp_public(),
+            'records': {c: {'name': r['name'], 't': r['t']} for c, r in DB['records'].items()},
+            'champ': sorted(([DB['students'].get(k, {}).get('nom', k), v] for k, v in DB['champ'].items()), key=lambda x: -x[1])[:12]}
+
+
+def api_prof_state(b):
+    with LOCK:
+        w = b.get('watch')
+        if w:
+            WATCH['key'], WATCH['until'] = w, now_ms() + 3000
+        st = common_state()
+        st['race'] = race_public(RACE)
+        st['salons'] = [{'id': R['id'], 'owner': DB['students'].get(R['owner'], {}).get('nom', ''), 'circuit': R['circuit'], 'laps': R['laps'],
+                         'phase': R['phase'], 'delire': R['delire'], 'names': [DB['students'].get(k, {}).get('nom', k) for k in R['pilots']],
+                         'tv': TV.get('salon') == R['id']} for R in SALONS.values()]
+        st['students'] = roster(True, (w,) if w else ())
+        st['ctl'] = CTL
+        st['comp'] = comp_public(full=True)
+        return st
+
+
+def api_tv(b):
+    with LOCK:
+        st = common_state(int(b.get('evAfter') or 0))
+        view = TV['view']
+        if view in ('mur', 'eleve'):
+            st['students'] = roster(False, (TV['focus'],) if view == 'eleve' else ())
+        else:
+            st['students'] = [{'nom': e['nom'], 'color': e['color']} for e in roster(False)]
+        return st
+
+
+def api_show_data(b):
+    with LOCK:
+        return {'id': SHOW['id'], 'duration': SHOW['duration'], 'drones': SHOW['drones'], 'mode': SHOW['mode'], 'queue': SHOW['queue']}
+
+
+SHOW_INTRO, SHOW_OUTRO = 5, 3
+
+
+def show_prepare(mode='troupe'):
+    keys = [k for k in online_keys() if show_program(k)]
+    if not keys:
+        keys = [k for k, s in DB['students'].items() if show_program(k)]
+    mode = 'defile' if mode == 'defile' else 'troupe'
+    if mode == 'defile' and SHOW.get('who'):
+        keys = [k for k in keys if DB['students'][k]['nom'] in SHOW['who']]
+    SHOW['mode'] = mode
+    if mode == 'defile':
+        # chaque élève présente son spectacle complet (son programme sur tous ses drones), l'un après l'autre
+        q = []
+        for k in keys:
+            sv = DB['students'][k].get('save') or {}
+            n, d = SHOW['n'], SHOW['duration']
+            if not SHOW.get('force'):
+                try:
+                    n = int(sv.get('shN') or n)
+                    d = int(sv.get('shD') or d)
+                except (TypeError, ValueError):
+                    pass
+            q.append({'owner': DB['students'][k]['nom'], 'prog': show_program(k),
+                      'n': max(1, min(SHOW_MAX_N, 8 if DEMO and n > 8 else n)), 'duration': max(20, min(120, d))})
+        SHOW['queue'] = q
+        SHOW['drones'] = []
+        SHOW['total'] = sum(SHOW_INTRO + x['duration'] + SHOW_OUTRO for x in q) or SHOW['duration']
+    else:
+        n = min(SHOW_MAX_N, max(SHOW['n'], len(keys), 1))
+        SHOW['drones'] = [{'owner': DB['students'][keys[i % len(keys)]]['nom'] if keys else None,
+                           'prog': show_program(keys[i % len(keys)]) if keys else None} for i in range(n)]
+        SHOW['queue'] = []
+        SHOW['total'] = SHOW['duration']
+    SHOW['id'] = next_id()
+    SHOW['phase'] = 'ready'
+    SHOW['startAt'] = 0
+
+
+def api_prof_cmd(b):
+    global RACE, DIRTY
+    c = b.get('cmd')
+    with LOCK:
+        if c == 'ctl':
+            for f in ('freeze', 'unlockAll', 'noExamples', 'salons', 'showSimple', 'noFly'):
+                if f in b:
+                    CTL[f] = bool(b[f])
+            if 'only' in b:
+                CTL['only'] = b['only'] if b['only'] in ('missions', 'free', 'fly', 'show') else None
+        elif c == 'goto':
+            if b.get('tab') in ('missions', 'free', 'fly', 'show'):
+                CTL['force'] = {'id': next_id(), 'tab': b['tab']}
+        elif c == 'msg':
+            m = {'id': next_id(), 'text': str(b.get('text', ''))[:200]}
+            if b.get('key'):
+                if b['key'] in LIVE:
+                    LIVE[b['key']]['msg'] = m
+            else:
+                CTL['msg'] = m
+        elif c == 'wipe':
+            targets = [DB['students'].get(b['key'])] if b.get('key') else list(DB['students'].values())
+            for st in filter(None, targets):
+                st['wipes'] = st.get('wipes', 0) + 1
+                if st.get('save'):
+                    st['save']['progs'] = {}
+                    st['save']['wipes'] = st['wipes']
+            DIRTY = True
+        elif c == 'resetcode':
+            s = DB['students'].get(b.get('key'))
+            if s:
+                s['code'] = ''
+                DIRTY = True
+        elif c == 'delete':
+            k = b.get('key')
+            DB['students'].pop(k, None)
+            DB['champ'].pop(k, None)
+            LIVE.pop(k, None)
+            if RACE:
+                RACE['pilots'].pop(k, None)
+            for R in list(SALONS.values()):
+                salon_remove(R, k)
+            DIRTY = True
+        elif c == 'tv':
+            if b.get('view') in ('auto', 'accueil', 'course', 'spectacle', 'eleve', 'mur', 'defis'):
+                TV['view'] = b['view']
+                TV['focus'] = b.get('focus', TV['focus'])
+        elif c == 'race_open':
+            RACE = new_race(b)
+            for k in online_keys():
+                race_add_pilot(RACE, k)
+            TV['view'] = 'auto'
+        elif c == 'race_go':
+            if RACE and RACE['phase'] == 'grid':
+                RACE['phase'] = 'running'
+                RACE['startAt'] = now_ms() + 6000
+        elif c == 'race_stop':
+            race_finish(RACE)
+        elif c == 'race_close':
+            RACE = None
+        elif c == 'salon_close':
+            for i in ([b.get('id')] if b.get('id') else list(SALONS)):
+                SALONS.pop(i, None)
+        elif c == 'salon_tv':
+            TV['salon'] = b.get('id') if b.get('id') in SALONS else None
+            if TV['salon']:
+                TV['view'] = 'course'
+        elif c == 'comp_config':
+            if COMP['phase'] in ('idle', 'ready', 'finished'):
+                COMP['duration'] = max(1, min(120, int(b.get('duration', COMP['duration']) or 30)))
+            lv = [int(x) for x in (b.get('levels') or []) if str(x) in ('1', '2', '3', '4')]
+            if lv and COMP['phase'] != 'running':
+                COMP['levels'] = sorted(set(lv))
+            if 'hints' in b:
+                COMP['hints'] = bool(b['hints'])
+        elif c == 'comp_open':
+            COMP.update({'id': next_id(), 'phase': 'ready', 'startAt': 0, 'endAt': 0, 'scores': {}, 'feed': []})
+            TV['view'] = 'auto'
+        elif c == 'comp_start':
+            if COMP['phase'] == 'ready':
+                COMP['phase'] = 'running'
+                COMP['startAt'] = now_ms() + 5000
+                COMP['endAt'] = COMP['startAt'] + COMP['duration'] * 60000
+        elif c == 'comp_more':
+            if COMP['phase'] in ('running', 'finished') and COMP['startAt']:
+                COMP['endAt'] = max(COMP['endAt'], now_ms()) + int(b.get('minutes', 5)) * 60000
+                COMP['duration'] = round((COMP['endAt'] - COMP['startAt']) / 60000)
+                COMP['phase'] = 'running'
+        elif c == 'comp_stop':
+            if COMP['phase'] == 'running':
+                COMP['endAt'] = min(COMP['endAt'], now_ms())
+                COMP['phase'] = 'finished'
+        elif c == 'comp_close':
+            COMP['phase'] = 'idle'
+        elif c == 'champ_reset':
+            DB['champ'] = {}
+            DIRTY = True
+        elif c == 'records_reset':
+            DB['records'] = {}
+            DIRTY = True
+        elif c == 'show_config':
+            SHOW['n'] = max(1, min(SHOW_MAX_N, int(b.get('n', SHOW['n']))))
+            SHOW['duration'] = max(20, min(120, int(b.get('duration', SHOW['duration']))))
+            SHOW['storyboard'] = str(b.get('storyboard', SHOW['storyboard']))[:900]
+            SHOW['force'] = bool(b.get('force', SHOW['force']))
+            if 'who' in b:
+                SHOW['who'] = [str(x)[:40] for x in b['who']][:200] if isinstance(b['who'], list) else None
+        elif c == 'show_prepare':
+            show_prepare(b.get('mode', 'troupe'))
+            TV['view'] = 'auto'
+        elif c == 'show_play':
+            if SHOW['drones'] or SHOW['queue']:
+                SHOW['phase'] = 'playing'
+                SHOW['startAt'] = now_ms() + 5000
+                TV['view'] = 'auto'
+        elif c == 'show_close':
+            SHOW['phase'] = 'idle'
+            SHOW['startAt'] = 0
+        else:
+            raise Err('Commande inconnue.')
+    return {'ok': True}
+
+
+# ---------------------------------------------------------------- serveur web
+def lan_ips():
+    ips = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(('10.255.255.255', 1))
+        ips.append(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if ip not in ips and not ip.startswith('127.'):
+                ips.append(ip)
+    except OSError:
+        pass
+    return ips or ['127.0.0.1']
+
+
+IPS = lan_ips()
+
+
+def urls():
+    return ['http://%s:%d' % (ip, PORT) for ip in IPS]
+
+
+PAGES = {'/': 'student.html', '/ctrl': 'ctrl.html', '/prof': 'ctrl.html', '/tni': 'tni.html', '/aide': 'aide.html', '/guide': 'guide.html'}
+TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+         '.png': 'image/png', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.gif': 'image/gif', '.cur': 'image/x-icon'}
+CACHE = {}
+
+
+def asset(name):
+    if name not in CACHE:
+        CACHE[name] = base64.b85decode(ASSETS[name])
+    return CACHE[name]
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    disable_nagle_algorithm = True
+    timeout = 60
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype='application/json; charset=utf-8', gz=False, cache=False):
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        if gz:
+            self.send_header('Content-Encoding', 'gzip')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'max-age=600' if cache else 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        gz = len(body) > 20000 and 'gzip' in self.headers.get('Accept-Encoding', '')
+        if gz:
+            body = gzip.compress(body, 1)
+        self.send(code, body, gz=gz)
+
+    def is_local(self):
+        ip = self.client_address[0]
+        return ip.startswith('127.') or ip == '::1' or ip in IPS
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        name = PAGES.get(path, path.lstrip('/'))
+        if name in ASSETS:
+            ext = os.path.splitext(name)[1]
+            data = asset(name)  # contenu compressé en gzip
+            if 'gzip' in self.headers.get('Accept-Encoding', ''):
+                self.send(200, data, TYPES.get(ext, 'application/octet-stream'), True, ext != '.html')
+            else:
+                self.send(200, gzip.decompress(data), TYPES.get(ext, 'application/octet-stream'))
+        elif path == '/favicon.ico':
+            self.send(204, b'', 'text/plain')
+        else:
+            self.send(404, b'Page introuvable', 'text/plain; charset=utf-8')
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+            if n < 0 or n > 3_000_000:
+                self.close_connection = True
+                raise Err('Message trop gros.', 413)
+            b = json.loads(self.rfile.read(n) or b'{}')
+            if not isinstance(b, dict):
+                raise Err('Message invalide.')
+            if path == '/api/login':
+                return self.json(api_login(b))
+            if path == '/api/sync':
+                return self.json(api_sync(b))
+            if path == '/api/salon':
+                return self.json(api_salon(b))
+            if path == '/api/ghost':
+                return self.json(api_ghost(b))
+            routes = {'/api/prof/state': api_prof_state, '/api/prof/cmd': api_prof_cmd,
+                      '/api/tv': api_tv, '/api/show/data': api_show_data}
+            if path in routes:
+                if not self.is_local() and str(b.get('pin')) != PIN:
+                    time.sleep(.6)
+                    raise Err('Code PIN du contrôleur incorrect.', 403)
+                return self.json(routes[path](b))
+            raise Err('Adresse inconnue.', 404)
+        except Err as e:
+            self.json({'error': e.msg}, e.code)
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            self.json({'error': 'Requête invalide (%s)' % e}, 400)
+        except (BrokenPipeError, ConnectionError):
+            pass
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+    allow_reuse_address = os.name != 'nt'
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
+def main():
+    load_db()
+    try:
+        srv = Server(('0.0.0.0', PORT), Handler)
+    except OSError as e:
+        print('Impossible d’ouvrir le port %d (%s).' % (PORT, e))
+        print('Un autre serveur de jeu tourne peut-être déjà : ferme-le (bouton Stop de Thonny) puis relance.')
+        return
+    threading.Thread(target=saver, daemon=True).start()
+    print('=' * 62)
+    print('  NIJAL — école de drones FPV virtuels')
+    print('=' * 62)
+    for u in urls():
+        print('  Élèves     :', u)
+    print('  Contrôleur de vol : http://localhost:%d/ctrl' % PORT)
+    print('  TNI        : http://localhost:%d/tni' % PORT)
+    print('  Code PIN (si le contrôleur est sur un autre appareil) :', PIN)
+    print('  Sauvegarde :', SAVE_FILE)
+    print('  Pour arrêter : bouton Stop de Thonny (ou Ctrl+C).')
+    print('=' * 62)
+    if '--no-browser' not in sys.argv:
+        threading.Timer(1.0, lambda: webbrowser.open('http://localhost:%d/ctrl' % PORT)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        save_db()
+        srv.server_close()
+
+
+
+# ----- pages et bibliothèques intégrées (Blockly : Apache 2.0, © Google ; three.js : MIT) -----
+
+
+ASSETS['aide.html'] = (
+    'ABzY8000000{^93ZF3vfb^fkjaYavCum(tiASnu@m{645x}&#9lt1)K=VJE)xYlBKeRmfk&EbsQ51ypc#xHW5iPK4(G>xTX(sVk`TQk!S#`KTy4>Uia&pGGrVgZ6woXp'
+    '4;u(*3)&dYP2bI#T7)i4S2<J72OK8p5s>HjLy@!-Z%-!0+0(c#|i$mCiDL+vt?-&iX0ertQlKaKUs+*lf0^E6FdzNCUA&P|L_Pi>eFZ-i!S1JmL!O&i<X>Zp|kIx;ufm'
+    '?F1%WcKd8{&)L#)Y&^9s{`#~ldG^$sg07{?5@g)-7G)GUst*=N%E6cD=uu_ePvCr_1Dc#tEB^LT=$jsMrZAs#`gqY`u+8OuY)haF-EQh+hz-2`biw(xAp#JKRCVe*C)N'
+    '?sFm5bZ9M4q5*HfR!jqkmb^{xC*LG4JhV<Lo>6Km*9-rX#yw%qu8y$CVY8NF>n@f+(ATjFk>r2gjhtoAP9cQh~INRUp>EOx0B?Z<TYuAwFmv@3Bq8+w->l>ZUPGn=#8X'
+    '7wo=H2$n<_@ocJ(+HMb7eC<+G#yCy(czrrOx6Pez~Q?H;XLqnj;<LI~V<MdS%#d4%eH*PICoEdaE!q2UwC5r~_=u#F+_~noE2Hbx%8&JY8z~BhH`e^vX)A2j*m?k3_TG'
+    '?d`R6DmJByJekT)wYSqFwSf_Mv8S<^E>3EqApvOD8aN$Vm`<bJ*$mB~>DAkWoZ4%f+m+b*{eCs~Iwn=?8(7<GkLD;ctcg|enE$s^X*SQ3QI{TPNn}GMIth-Kci0SuI!v'
+    'D8Req1Q>;^sESl`@iZd_}&uU&7hbT*f91TRY2&U6kI?Nia?_S%})BiU`&<~p*$PGs^N`^Zw*D>mQ3)@sV$BKZv4C(}nA+Wf3}v`<S3s?_h`m0sUm@3-;p`pG$iW6zioo'
+    'fk%A`g!;IoG20uEk(OkO3!PRq)bv>pV{^L`U2Ts!$|rMUNh{>$jNV~cIxZX6=-U#ut{=APyE9zo~MYKNp#}3CVOA6?M((nwtQ(_7GLQ_Nsyg{HcKOY+#NU@?$G~Qxf$U'
+    '}ZpdefQJi(1NsZ1MWVfxp&6^_|!?>Y)*jKaNcgxE=1D$r;H7lpjvdGEo`RPQZ5P4AD26^jSrP#~4ws|VquEK<+Bhl<?C9h6E1D?zn+BF!Oj4sW4o!v}lc@dbpJ-lMp`&'
+    ')foZe-4SPgitKxNVbo<|SCn8h~@bOR$yGl@O7_xY;*goMvvBSHkO^t<KizO7diOOV|2a=f<v^>t=&6CK%eZI=YS75kvy#%$(xEA}jYQVWX|#(b}x%br@#rV%>sRpAIc7'
+    'gq+oM<K(H+>FJdxy>MPUeyMJ|@}*a<Z|m(~V-|KiP<GC_%jV41u9X|{7;WPr5I3LK`RSEh_abv5leX8^{-P$tNT-?UmLEzRBVS+JncMtnK0JB3FmrR1w}4=SxJ&knmzs'
+    'Haa{k;wCopCjG;uOT&M-DEw+Q)uiabe4x!V0PqV!YFsdMd|i*22E%&(73Xtm<tc=B})Sgh{-jSA9&kwU}`MyJ!@Ubl$(?fvP2cs^dnNo?xmA}5|z**fdCMUM=H#iU42b'
+    '2ynZ`bo>inGH=>j}sf7vJ{&h=Fb1VL#wtHz1Leb`cFSzNi+Pcx{omDmr9#}WgI$rnsqxniA#r|5#7$|>6P78A$7Z}LNZAQd%K|>t02-@c4LWlzclm2hrZc|5{{QVi~RC'
+    '8YVxgv`*&`uTln+v{=M6ec2_YPRJMI7(ZtWY>E7g9IG#}<{y69;Q)BD$!bF+s!jckjl+nmE{Yy>N*EUlapAEsIuI{d;d$QP--QoJ)AAb1hyXtnFJL439k_Y1S1MRTdI>'
+    'sa*+>zZo)S%zd**o9Up)*-#)Z|3~pEsaUicLWmE4!;0NQ1FKhc)vg#(pL*;$);6NudH06_$?Ev+?AMky%zaT@kC@-d>R4G?@t;o=iSd8zAzw-^WV3tG&JH#COP55|Dhr'
+    'tm-E=Ytnv4lb?-@qE+yA^_{202Av6$I7ZmOmkis^6C2@!k?)nfFjZDK72}9@L}`Li&{(7%9Qfr|Aqg+CZ~s!=!Mh`yWr#&2_Q>l(CB4ZD%V#*ee{VXw7iPNm8YyEC;Y|'
+    'pf_95{!ONvbG0>|UhVkodIiF)2DU{bV1HJu74FJMv*^U^zeP<DZNgUDjfe2xWkoqh6abw|g6asI6poPyU^21Ap=VIQR72z<lfP??>c3mVT|GD=}j&cHe#Tbz+4#4}7j*'
+    '9sf5W3xgQc4e210?Cv3P44L9-aY)T3nWZK{(3+%#)`0$W2Mv7nK+amSLub-@@4Tlo+E@ve)wa!MhFEq+S`>9mN7i!0k>e9h%3f5l^*kXn=r)!zJw1WO8xLR%rb>77`Gz'
+    't@q*J8K2s0adsJh6ZNU-;I?WB_)udE1w8Tj8xtA0{#D)ZIwx*WFa<1u))t73QE0eLQumeDNpec&{1agjeb8P(z2KQg;009bS53e%L@rQu?6n4Gv1RsB)_OlCizh49eRH'
+    '}ih*qZJg6J!pd*-RH><jVtm?7<57P((u~KO-E$nyCrstY`21bfMJ#P2JU#{{WUiGaCyQzFRs>$nt=R1qp&C+;j4R<Tl1>Aks>>5L2JbIvEjSyvU$W6R60J2zc1LM`>0+'
+    '{;D^XRk6M+Gq_BSHV4%zd4eZ(SIOZgzxY7@u#<Nx$naj%UM^2YMpWRFAwXYWuBn)uDW|8M`ctqoh`b3E3)TSoyfRtE&Dzkn0F-|A91x4Y_>E1<T7im{5v=&QF>@&4)#n'
+    'fPhaZ0QBXu)M-YO<9)YtrRZpYr4@aKV#7}%JFSqFxkQajQqKDo(r5(m(qFwE&38e!9p*{iWZ3wO&ILy}_bj0Z0G9>cO9MmFz{R_@-1quE20RDaPqp1rRgK*S2pRk#Yz9'
+    '%B%JA{IfA0Xb7QR9lUBkAh;MhX(I-?dFymk&lrv4I$c<naKFTzo-YLMjT<}gX4Ud#1)qB7p)M|DA=AUHcnmu3t+k&m4F5m0I`hB<ln_&xkI4sCvIdo1W5!iWDG|neJFx'
+    'o`uqhcE8q~wp~9IF=_!^sYR5u^$8%yi7y%7Lx{QItBr5^=Wv+0M)sPdw14l$_N*~yz;JTOVCno9l8*p&`-c<4&M|+A0(b$~-AqNQmgQNVQaeZz6$0BX4&p$(vFRZ2q>Z'
+    'to{SCB4C=-DUgE&^dv7cNKAx-v+fJ}?sMl}Ax284wMG8%<s~jsy$ra1lZrh=Y<Pr^W#dX2fFqYE_xY|CO1!Ga+S*%z23^3!j5m0n!^A%iU@~Nc>KtxYZ*QXvp{@SaxS_'
+    'jwAId%-ug+uJN1H)io#>DzAj5FCNpV7F=P_t4tExiOAbC7HB~6orqLYyvcN7I-<#3AY#%49auI(s?io~g%&8e@>Tu(G1LW|BOR7#1(P2U01aUJ#OinzBy8-_Wei<W52#'
+    'cKtVBf*TB7VYD*^1wpCjyi`FoNN{XQrxb`8JExFCq7U>YKwr2(ohOQl?9p(@>br~^Xzz!Lr2Mb5o<kh^Gil|HFg<q7d>L^l60A}%sR<C-$;Q1|>0!Y3`%zS_8V-(g1};'
+    'SMph9Ogy*(e{V};wReC1I<9>gA<~Oe2<C7bX8sma#QdCGBJ7pEQ-af^Sl484kg5R!4s1vJ!hpl!Bi%{Q)46|PWW#b%0g@q8l|WaGaNP9%Meq@`UrK`RA60z1U@UVm&qq'
+    's1KVasW=jM-TW;1ThK4;WA(8~eW6##v$#WnA;eAP7N`VoCfBqTUb4e*YbT8zlgth0Gsf~P$`6Fm4f)bMBoVARW0)@g=+Vnsd!O+NO;I-wBfe<3(Gu10dRe4FOngZ!bze'
+    'x|jfl{hQ2Rx2aEoA3*RE(Ava=vdrCqYK!FO)NC_y>hT-b%IP!~2i_=5|xPar@z6Q{B9C`!NY~|M9`&d$&~sI~*le2pU4;;$=R3mxZrKKurw`uzAG?@!uQJ6=x0@Vj*Tm'
+    'NiU8nn`oFAIV+;$#^#s*$p$dg1RTNS3$O|XFS6c12SfPJ;=}%OD!NrhA^JN+)<|G3I^dWNaZFPK*n*8I^lIkpOscR`$@e^g5dtKp*5sH0kk1%x#)XlLGl>h1v|@-ojVP'
+    '-g$9@}W0@eojzcJPL!XteC3*kzRItoxXYEW5SlvR9B?U<aHBbLv;TqWR3`7b-ccYgPOzkQ!`5aM@)oxtta9=uTznZttA2zd*9k3D>sDuyx1K6dCS(1XlbAkX8Lq#`77N'
+    'XSQ4p2wBc2-F61Stx^24%Lq)&uJDayBQ{%v~W~U?^!38C6oJ{i&QRq$ooQw>_9z$n&p?e>|M?U$!bg%AoX-p$K=!fy+0j)c_d%X>+w)h%h^}Y-us~b^4WVIUG)0Cq^Q`'
+    '1GXb3U+(aMFPW0@ei9Gy^3(ZdQjrtU~&P{O6YEmYBxfdu*KWF~QoRWk7Yv_?gaD{v1NfEj0BT^UD3`~JK6cjmz)l;-EY)TN&n7jgsM`ca5{59o87nl^=Picq9r+COiKg'
+    '1cZ5ttaf3`@W#VhIM~&E@FXAPgac2^ki7HG%`JACL}{JmGRx(tA_rwvSE-&XIMfT9xk|mRt4vgOPy@!jK6I01`T;UYdIR=q74aF<UF8-9Gb4|HSkZ(DzK;q_gKfHs35F'
+    'QijCLCNnA!Az?{fl8#Te9M?lcmmna_2IXvDHIMx8_b`Dtry`!;!z0OOePC}+p}z0OLGs{?%zs9PI2T^v{9QFD#sdNwObu(ug^U|o7B$O@w|7~F_|d<s1E;fLEj1jXOeH'
+    'BeG)AV$5Ea#{caSP!@nVZ&gy&fzBf*UGE-Eq8n?0%oxpO@6PQ_+~dHZ^&aTM3z)P+!2$wNwr6k6n~mIWJN%Df7k6GlkJ#+l948q@g@2NpXW6;W<U)`hDO{uY;ZxzvUT#'
+    'R=vE9}H-*CYd<}ODf4Qy~}FatYuIal@@>S9f%uV=6sGt8>woO&?_mQcm=7{dy{ZN_znsTP)TFk7p$`xp2K`MaRVLOOb+dN|FnoE3C+UV=}*-yKj>=7V~JWA9F!8HB=Z}'
+    'FI2=(F;2q0e^xwB}oqT`%bLPxRSV2KWy<bb1a7g`}NiG$@b4oC@3tA>_p{E@2)EpcK8Yzn`t*HzE2@&N0tAIOzb8;EB-?tPZDc{$%5<>vbUG@cElxGU-wQ?TG$^^H_Ee'
+    'g(*7rh=>r~{P-Y+kqzcI%r6S1$>*_X!HCNPD~AFTY(%h#|1M7Ks3RJJI_N{I8GvrdASs$Pa`il{B%dAc8(w<Jd}>+`A_w-Nb`nX~E<<Byx3O>GOMvVlro=RFY;7zGQ8p'
+    'UDDbp2X{qwNX4k|6Bww`FU{4X3ren^zN5In8BJ*f6{#}vpvaRi<Ke=e6oti$$n7H?jZKx$arx0t3Ka6sScM3bflsbFl?%OOenLl${vH`Rx_Q}1*JnpJFQf8R#O)ML;Lw'
+    'ZYP!7W%BP_5dE}Z!pDvW3b3cy#BmXB&C%=KHY)eu0Q+cumu4(aoT$`&ki_UVt*Vc~iScvJ3dN+E>4){enmg`NfVTW}!CDr@jb?0?|_zW*a4%QvZ%Z);?1-#My+i_7LYX'
+    'Dj6vk<eaVg=Y9bb_T*JmdwCW!g2}3Xi5}4$1n>3sf{IkE>W3EickW|7Maxgx}+%}FRV4DMk|T}h@Ua{X<)R-U<R7+^!T>IbINaq2~amws2=2$<Dh0nA%?@DBtW6l1Fj('
+    ';9HHU{Qqkj}O)@Pbx|E81L0afOZD>lExWrO*2h{<k0a+O^%OrvOt5lyTZNbA)Qm<p?j3J&&$|KJ&|IFehw^qJE#db6KoFM3}0=74;Hf3clp7{}6|4O3*5+J;i@j?#!oI'
+    '*6^5JVm5t#Sxv;cVlpGnt=!!g6*A?r3E7jaAVSH#cC=u$xSAMGUbhmIRuDEYn!-cXB3MjLRQk&&~+Tr%L`Tagjdfdld1w>qBLTX}*X8QjMM|sb#}x3+@ya5jP8AP}09T'
+    'kmO!4TvMb&_6#pfqzJ|8oVGqVI-@?292-~G1>{wL6=&m-reIrU`q;_9O@173E1G+e3%CG;UoKkp&C4!mnSO9bA+J}jsBu`-T+g;-vr>OX!@1{bZFmmv4Sa2L3wv$Z+bf'
+    '2Kg`^--?IItpgz8y?R&Uc0QJp+w$)QBK0>ku;U%IgBCSNdVrsxMs!@FP>Kb;FO;eCu6?G&=8ph$!lN!R>#8O~XYvb&i&<8Ldflc5_PO_|Pt7sf)qh1c%Z-|>vgQ%lcae'
+    'DM-RTA#4iT7c*gNx~Ne1z%^F(LdSL*hoK#tPCYTZwz#6-~}N9JD)((Wu=3QYJEiLUrKDw{`I+7yi?SY!13s>X?#XF=-WX-sMwX_H1xuJzsc41$%`h%EUp#d$^Sm1hLLY'
+    'FqCrjHveY_F-`)@xrm8K~HxVVc=Ug}@!3aQ?6v#fK40Q5*Fr_1v-^%`cSDbqT6xqu03#a?%f8wlOqo6+%WcdlTw1`I4CSSa#_f+2$lFHz|6$tK3E!1y|*)N;6m2kqP0E'
+    ')CyDvqQ(%naCPYztTW$!}GZBq^>h)g>?!W#~E;o!pOGeDZHri_Wt7@-jf(M)?jynFL8Gb_!IBW%4V*|4>|7a$>e9^4egCX_Fa3sVJdAGS3kc;_)H!EA_%J3pr<>e#Z4e'
+    'jk>{es%NqZmQ7aPfjFC_4@8M=CO04eb@^;;@Tn{m>0PD@;9l93?D6+e;`t1fVa?l;D&p!FHFv0-?UFtPe0C2**DeeRqWml+7pZELQ*$H<4fnkq1?{Z5G{ALELeg<j&;N'
+    '5tEN#B1S4H>O=wBOjd`q+jTY{q*l9H0!6>@C~0y$z4bZN}lH$U1~<0`xK1ePUG@Dr&MBjH^`-I#=eoXynkRAHv7n$7c-{Q|t(*+iGSK9Yn*QmF<@NqSr+I~20xu)Nq*M'
+    '1uPdO+Z93lM^fi&evG76?7g|pQe@e%fXYh#F$u_bR$L!0FqIS95gsW?+iCACVZh{@?EuFgVpoiLj@VBq=a<6;uwLoU3+7lX2>kE>PBa4jlR%Yn44FcCW7rPT9ro!$;-y'
+    'iu5acbQLwb^O4hgXDsFF7+u?b?t2%4T7kliYcIj8-w!cyj!3JRb*>TKBV$td@N#tWG3lQgcDF9K&REmc_B72apZjjL=bmxjJx*iqzMZOnCgte-54UL3|^ITYNYhP5-tF'
+    'XqO;TGlQ9?OaEP<xV6KJHSZ!lR_=%P=3x^*;-GjGf~C#6Am7SO&E(gsaW@j?}4)fUe<5WWDp1K7QR_EVI&^zyw?*6th5EY(C9_P_4Ao<0%Km)`}TcCn-KPTm2QNx%*@p'
+    'z0LW+Ou_0Wif>{%3GPW=vA9xe3t1e!_Cj9cR#(oNY=}Auaw(le9lYdsaubwKK!YIz8BiN5lJwV0DR?sI)}pXu?Dw`M@9;&Ks`lc@j_God=l?M;BrW@rSCiNAt1GzC>hF'
+    'Y5bN>7xp8~rZOE(|xzj1%5iA!3w3z76baV&rTlr}*(8#ue-V1x?YRrNKsqFU;&)L-gRy0eVNSPhMF^$no{mvN|;RBPX#egD_$L1d_tEfo+<4R-NCEf<iw;|P6rzGgI4m'
+    'cL81pz=C5X{nTkbSBGYU2pF-lG3uOcvTgzsxn5TRo!^0+h;PrGynm&N6+5>oxfsBInhyBqxbEPQbi@-ufm+5#Dzy-89b_F@VAF|@06$L>uEs*Cd{Ots-o7Efo(RI%1m`'
+    'Tm96dEZQfXq?Lf;NEukHCk<$%Gyu~-L>yGs8AMjl(x{Vl7Z_O*_k)6-YBvs4_4R86;0KjHx*i?LaJ{IDUapsD1Wiuz>A`Mkn=_-@2-+FU7e51Na;qS6=Iz`Ej7sM137<'
+    'A-vhHx^;PV=eHQP;(%gp#I87Rba1NiT9Ud>!Bb892%75sMO+bjw>MMEFsZp_6)a%F2QjK|V`AkQB0hALIS^h*#1fD>DnHSf&LueU;%GwQJ9w`uRIF{vKB~N3*(PIP$!Z'
+    'suE>=oAPhINGjC`Kr8-rN7+4Smd&vYyk2r3?mU#OGVTJ@;$TC{^3dyCTI&n*D{7iz$n8~bpHkxLa?WUd`;pPn!y8MSjH1twacL=@?W){#MZX@PyF%5WKl<+UrL?Mc0lF'
+    'HuzINd?<7!N2?ec5E)xeDf0}o0c;Y66kON_mG<<-qU=brDy9O>hC)&7XuImz@QDegn0q#0>ha$}Q~In%s}>i?R6LKN~093U>c;1UqaR%eEytQc)>zG@Bd?9)#uA)9;)m'
+    '0Zisect8d9qfnHj%@&FkDC4;SkPWH&u1y78oxF>lH4m2|Bzz)IT~|F-8vX&=CiKzx7Mfkbwn!NxqnH)B&qtx5wQ^$AmETr6flK@yNzalHT}L0q!d{J#z+5yP6(VwF1;`'
+    '|2-V7}r+mYxRt5D}7=7GY7;rG_?IR8guGSY^IP}>+QvDL`k7{J2JQ}syYZvioiVDb=`DUnLrTPop*r~s|L-<9B7{ebSB@E1mwWbfMBxvpbJ%Bu+;ulDn<gqy>@?sM8W#'
+    'C{b)_1{;rB%9jx$-7C!Kyr;``xy;<GJ5gy+iT8u>XIM>)3vAKL7v'
+)
+ASSETS['blockly.js'] = ''
+ASSETS['common.bundle.js'] = ''
+ASSETS['ctrl.html'] = (
+    'ABzY8000000{^X8-EJGl6~5O~Ot&`{K#HVfH!8VYK$YUcg)9q_l3W(U-61*F?966nmXs<OaBc$RA~I0925K}-i?*qi^d?17r06BzL@&@hLcf_^{)rSF1G!mp=jY7%`Ob'
+    'IFZ1|Hz#r8a7q;FFZh3-iNmA!V*)dAiaO`<SmmXf$nwPCg$<hEPg4$4tUQ`Qa!oDDOjZ9rlrEt6O^<caOK6E@&6tNND;m)vqHswSp_wHpv&xfLurc=W5CeRA{srQfYb{'
+    '}L?MBw=KrL|7}<go4XcqM2w1#-0mi`i$YYzGmHaQ1e3@u`xlk7W$WH&6!f^sO0=Y4Vdl<HEhz{s%L9IjZ@0yMM}>Ky_!GYu4iYhl<FRr%{p<bS{Y3eE_=<!CZ-Z@GC|L'
+    'qJ<XF=k7j=K+1iFy!;A4;SFkfbw~Y-{@Sd!4%Tm*f;SQ$9;@`{8NWJA2SBDy_-Q$@P1h03PxJbDywQ6kD{UIIRyXe9%Rl|S7nhgk;D%XIt&0-mb^vt?Vr?-C{GT!Uk=6'
+    '1c_ij`2hIiUJpwHlwVw}wh5)sANLwCSH!Dnu(cOjivPEVfO&Lo|YD7VT`@cPGpl(wd&XHRICz&SuCN_SHlTmk21Uc7%#gTOAso_O!}nQYx2Gxw+ozKs~0L&PbyKPe?K8'
+    'HjXE&nkGCqP3MG(Teh&l$E`en%R30CZzy?D?wfT*Pp>~)3kwiMVXeTtLk_^?UYL%;gbzq8s4?w8sGbT6(1s?3i=y2p2Pa3Pm;3L3a76arCm%l9hcrJE*06DIx5<L>C>_'
+    'H$AQqas-1>C~$#;qso!nX_$D7=N-+%e~6LQFf0-A_Hg2c=cnq^cojx;GYKs22ZY$d-_HUz%<8yS5TYbwdfhj&PzJYjc>xcTCW>|n+G=342rHE%ah+JVnF<R+Q*1cJ<j<'
+    'CsmTa`k8ONDjEOO;FOMDHj4_F}FrYm_^6V;6D90XA_&ry~EuKc}(L9^y>&_Evpc?UE8d$0FjEL6A2iPu94Fu>_qA4>y(j?c=aKN#!-c+e4rT-3^X?2J!&2Az^j&m5Sw8'
+    'w^M}u<?2;_-7WseC&GWAoBka<}h3mKfCEtJf`6V7#-@3;?i>2P4$y%NU(Gh2ojQ&KpG!~#K!wZgcRHWTcX|W+qVpVR5VI;$TMiMH`y#5<wwfkF9ffh6MgA))MIKGGqGR'
+    '_839bm<fi`!N-2^rF50@PCPJA?P)6SAvvREJ5xW>$jRu+Fnvw99pza~sx**RY@&f1WPq+@ZyAxrz9^YzI?jtOwDFJ8r3%eVW1hp~@@=9vfk;{8x^UVl7Le&D&Ga*22jB'
+    'g^>r-k%^j<u-;+yI1H|^q||bNc)9MsP<BT5`oiH0)+`z^weKCRDSv;qXdf&iD?$-+nE{fni2$VfEI#e1vm#0K9ur)HKm0IsLK?jMhCEiN?aAoc%}xApw-ZY$^a7t`Oa@'
+    'a{Bq)w9)vo?RcCw7Q)NyH(l@9l5L<!2aCzCNp%?kXbnuzNwJC^tQE3!BG>~QDkWcjXRtFoW~{*Kn8uR&YO7w!sW7<l3jugF8D)7fQn2A5Ki!ND9g?BsDS84}oKm!m7DE'
+    '!&vkoC5RQ*dLs%msjL5HwGa#K3#8-(IM3?HeG<VLUKtYA26_|xq1Hkf-OJJsZ1Q_WO{TRkFFE+H-s4=00we7y7mloM=rc8g5nRP>ktBuoGS$78XW`jM>`%gKG=nVXC#A'
+    '<3U-8UsglVpY`xVnzx&VszI#zrSlWXKDsv{5y2zab*W|{nV`Y_g;VFrmz%#~qEy)o&Ax3YouIaS}>PK$|PHjedRD0*Sq6U~|TJ<zd9YZMjqdM_GJrw8Ohp)eJJ~TA8@L'
+    'G{9DYDVHZu=?AoiW+G1IRse;Y4sWh!ujzfB_dBlqui`6}BL4_s>JrKmtk@d8%^MBD4OEA-MdM9B1Gh8pDZ>Bs2=SnYICQVc6|cB*(;U3{9dec945Y_RtVag{_m8i_7f&'
+    '0-a3kqGzDL?*SkMz&4ZfO+JG%KpoR&V@XpmOZ5jTg^y-cFYPa)<Dy{>f-*`nPdg0#1mf5Z8u+DW?chN@K%Xme%x?$dNEcCd*OZkQxOwp{*~<Ywcwol&GiUEDJ$tiW9^T'
+    'lTo__zqyB@y^g2#O|JoXU$`*-9~nt>K|k*M&M;c15dXn~x+e?Unn7M!?ytJ^*f*|MT)T(y}L)v<9Fw~dTB3jgaD<ix)qLCXfS%+a!pOkuT9YfE7X>vG|RUH;Lf7v9iv7'
+    'WqEW&2?eUO6ziM$^#W5z^s5V1)aVz{>^uNZ|gIPaI)^SeDMTq68u=CVIC?S!>CEHkSy{Rx?QgvyS^Jl=TTQi5a{C){%Mw6*b|OVux;MKx7lH0)<=CcUk2ytV|9;U4mHb'
+    '`^az*#AcxS!b<)d=wK>Gabg>(_dG&9y@3_L_bp~t8M7*uuPi=f8yDN>nyV?Gf9I+U;*s^?2x&RiN;Px?ac$(c3J^nGV<{9o1I>tTEU&O`v##1k&n2P3?xX(hX=6PdVu9'
+    '^q_QI<D4xaQ+y&5DHvUz%95Qk2!=)_l!h*x?fQ9c%6X!4sG}*b)E$'
+)
+ASSETS['ctrl.js'] = ''
+ASSETS['guide.html'] = (
+    'ABzY8000000{^94ZEqY$a{jJg(MKZynVTiKyCg*|DdJ>W_9>ucMwFG0LGMiOvZdLXxp|?)BM3NOj2KAn&M&#(93Z|!;<I%JB>8YiE;%3{yvQHXABcZKo~r7em*rB@Ie;'
+    'bY&P#W7b=6Z(RrPxRdr=ye=b2Hb<t#qfr@vLKlj-f1Nxp*bMn?zxGgE36p6a|X<?WTKob+~A+|@+S%<YvkYo2ClUaqJxO-hsCsi!t7Pj5%&%!a1NUjm!h((1TZggQ32`'
+    'xv6MWo!=a-}|#WN9x4~pQ(2$8yOW<n9NKRK4!Kk&Hjcww_lX!_~*tbPt)?E*Gno}j^5bRo0Ear>-BVKO+I>~zct*vsqsC<m&s%>84vL#Jjaup;jY=imr0sLxHp(=Pr}O'
+    '^e|j-apY;m+W1CDz<1~*<-our>na-y+8Ex)mI*RDt=H-oX8l7L@^|Ck7GaH|e-qd-VJ`Gk*%rrIX{d+6Hog8Zn3Y`?a!sK?cH`d{kX`WV?^GxTfGX2_Kn8qYwe>~V44)'
+    '<c4nBJ+e)6;U)U*F#2IUti6^|#lzvuAs~r)K=bmc1;uxWg~^bo96?%8_}d!*cJs8<#gu`@!iTI2{J-SkjLw(^<fZtUw(?D3cT>S_xKo3F^Mi^YrOT;Fh?!uFD(inVy=9'
+    'nSLhwJKEjd%o?>RU6pC0JJsLKo~bQ7ffvUblj-WBr5aLz&U@2bM-~RO+8=I5W*WHd4WOs~=Jsx_w#j5tk3GPkYOsa5-R{vCRe?D%D=zb2d-cwiWjY(t<syx3q-0OR^R+'
+    '!TgHs))Pw^_hM<VCbv0fc)ZwFg9gZ|B1!TNA}4NGvU6mgm{ShY`OA9pu5-9D1tj%=x88}7xXEFnjc!CoQ!5Tdm<dx!LM+P`Qn4N3T}dGs&6236)Hcw;;<w<dkOJGi)Fa'
+    'O@c!)j4IvW>SuBEvO>Jqh7T;UVCm=Nz0_wK}YJrV2SQ;;z{}guQ?rd^yI{8t@>6o0}YKCwn-1!g}b=J<5Y2w#urXBk$upTO&*G^e`z3-uaDz2EG{BjWU)RUO>-OV(O<p'
+    'N%y6YN<TKSQDMq=;j4oHnZhI431~Z$$xUu)Jub@B4*Vgu?Ive#{R!*N~l8f&8X+>U%{7~BlS@a#Rc0blG4<+I%4Coz+Mpx@)y#jjRNypG`!qDVtZ{7oTGhLKbXxjGhh8'
+    'awDCfW<KV7-^?x+L_rY0`NK7PAT9T=EiZ<#IhjyfAt94H&0cnC6Y>)^KOIbGe>A>56o7vUBCxfw^V22xG!io7GFV2|I#l;EI`3JXmJsZcEr`TX?kD^}Hd&Y+J26Q0voE'
+    '3kxA<HKQbbn(OTH#*=Zhs2(@fs9*ci8@G1#Zn)Kj9S4-dEAF!05$&cI#9_2ePJy`P;+|jLDD^lt7cyvnbMsGHN{n?@n34bBZH#<<b8kWT%kuQ%)ygc*v$6*Sn<gW&U%V'
+    '8Q(Z$tuhr`gACTL=1ik#uh<fTR6cSDqEMw_ei*HNV#a$!3+uejLGRmc3n%tTfz4vrT;;DE*3eP^qNv~Z>nal_eV6WrStu_)em55$Y{GD#EDCKn~Kt=iUkZ+mpfP*_Z>?'
+    '6QQD<wig0*`xqb8tJptMwhI`z`@+r`+GENZ`pg}Wlw+i<$0RnM%5F9IX6`n0G6@n^l32~?xlHl3K}sQUS8hV-w;x_zadnU_TXSYvS%ucby3`2A?a5-S6t}pUX*aW;<)5'
+    'D|Dom|9lm#TSG|S*9=vz|?#ccJo(7@qzXsjJL;KmmyD8m#@xd=BPNbHe%kp$$io#U+{zi5nL*Cdw9UQ#)`M;~T=FcHTZg3A*ZtSPv)3H4`(n)C4J|HCV!V;#f93=L!j@'
+    'Pqur~vm4)at|2G)c|_Ri+gLQv1M}gSWT$H|XCrl~&geVxAc{N}#gJ7FbYf3;er3J~(d4JU&n(6&nQtcZLfpaw5}|C9YQSx_Un`{K+WT1t<$bB;rA!3OrvWd`lf4uB&5R'
+    'sIe(ho3N7Zf%oT$DcAQmuxMKNiB*4L6WVi{GBPvTw}3>V2%Fo&sN?ezYv!TxNIrjFFsI4w+59<4+YELDABH8++Z(hCyp{s<rqx+)*42?I)ckoo|N0CcN}VB!sTj9)l+)'
+    'sso=j|bI)84|DkUm3&hE{fZ5n2+ndLnij6`{O|DMukCZx|}=mtW5`^C?{4AeBXG+eCJ#3b|Ilz7}p&;F{bh3%8wBducJY^dNU_Kc?}(!@=?0ZX~jv2az#VOV*4)612E_'
+    'uU@&J)HlNrNMqX6A=5ZN*j}kG1F}Rn;C4ImJJ`_-NFt)FY2+Wp1~qu0$7RxFDbBU4b?^bVoau+uX{W1O32*es(6RwHOKevJ7M19ZJ$3ElbX@C6qW?$-K3o)!*&{nN=kg'
+    'CP*Fexwq%$b3(GclFIJ`~>&;YP9z|y_IzFmQNm(n%2`LGmX!X1%l4HH)zTbZFv%ghuGVy{mVwKK|vx7r<(OH*st<ud+x-3l$LJK{@sJ{K;tLHKjTj(mIn>q<|U52OP#A'
+    'BJx&q7a8Y=vvE#m(T8DTzMADxjo7FbG~sD@xQP*U9`VZHqOr`iS<BHHX}rqwJXWQN*k7Bee@?P_pDK1<EM^b4iMazL0dyU?CVhvbhOm`?a&1iJpH2Q^j0rmIC-==pAc_'
+    'jQC(?aufpSjS&6|H58Z=V`gMuVLD^4FGSS(tHMn(aGDbP6Js?ZFyW99xv2_K;Y~tXw@Dv=pxzs^-RC498=Z0c#O{ZRf`pMWr;qSwcmc`>r~K{iWMWGBwm}bU_=hFv@H^'
+    '4Lq0Y+|nBb|1uiqihwIx<x>uFs*g1)iwxN?@pw7d9(w{hn|TEXr{UF$SToRf?=)Qm^#>b;yzbOgL5beOEmlq{l?>Dw=U@}+tg`+sKPOR0MM_)#qv@E|wPTYZxi>8w4Z#'
+    'Vi@{kg&)hx?5>I;7PhLVnF7#)J|53bkO$@PXjw*BvSL|Yk{|2vJSkPm>9;Fz~bP`<mrJ*$j$L3OerRq$wb#)d3EvF_jgQ8o6Z{pXG)rVd6-sWFl^R^0|zp$Z+?q)OhJy'
+    '!k6Qq(zWKwFN$TCL$GtbhfUtSsJ#ZM_<NZ9gAUKG#Hcm@gBX+&WpbZ_y%T!Ik_Ts}&)QsZoa{0Z<i@FO^k`uN)-iEW&4KelCj~IuBaeoGkfDu9~gjy*(632FE#Gy5wOb'
+    'BdXo|z`>B@4>RDwn7sq6>u(5MclZ8o(N$Bb4bX!>9nOKdTsaGgzR_9ireR%QFI}qa5^?AW1M=Y-?RTtW?6_RItz?$!-BEBoO{)<7OvXr<J_zUCVhBmV)>)O;BLu*JGAi'
+    'fLlv2ps+#f2kaP%Hbgt3im<TpR9HOCBO1#^2)tusprKue96$Xlc<@vw2)4OsjC{d#N#J`j8#Hz3?lKh%Z60E3<_tMZY{rz6mLEF<BZCJ0m|>%^o<gk>qTycz(acnCR|K'
+    'hAJZ1?|{Pv4a|4H4+vf7W_@Sc5+oO3w}6_VG6@P|SaPjS0q)J5$iW<!73T%Z3Mbois=I}aW<<HNQQ0J4%-xT6Y(1!Mw3p}Y%sSf6N9O{jQ`T|oFCWfkouFsYgp5(L3zh'
+    '&@7?w>D{xET4Z}NSre>xNksP&Vd%@b4Q3zE|}mZJx-Bd&Pc2b<d&HTS<Wnj;U*fOH`oqP8pI#^cYr^ef!clX!LJdJk1HYFZ&Oqh!krP20yE~%^BTcK$sPKaF;I-i8j&F'
+    'v;+U<iC*BH8z*=CP<XdbhMNwg;p$6*aTAA6H(jfT3nrE*Ks1WuHy%rFVnV%jCKNTT`*+^)W5nb?Y0}WA|g?#K<E=VZ?DGx;mOCX9EK)%|wydyDjq6-WOZXe4WE65AYWM'
+    ')KhDl@<ricCQCI#)<2##91V@Xee<4mf`+usL__ikv=KBJL80b3)#W$&`R)+KMw!=wkXYb2LUGB3zib3`tWHFlR*$HN9=cU87>$Am>Pgq%YVBFTkPBQl@h#NK$j1w=9Lh'
+    'Dwc>Q*HGdwjORlyVL(R!l{;{MtTFNsial%?!i&HEu>O2Z1~vaW_qewt0v=I%LXJkmy_u&W7G{YDwg+sF`N-x>d=0rXf^D&EP?ynQ$Ri|^(A#yR9dZgl`y^Ca#}uccWs='
+    '^9r}Q4_gsgCtD_{$Qc2=G;Q3UK0@m(&X#1K8D0rLvxQoLlqck-0!fzDqd=@k|r%=k+sfu(RhRs%UD5*$@X>A9)1nohzD7dj)$a}+){#O4|jF9X*Jj|-j0o&c@x)<_Hwa'
+    'nA=TPf_$_OfNVk0X!bIh675rjh<YFoT~8&E&!;v7G^zkqnDMC1b|gcRU5vNQLaNdg>XQL$1cn)kBR@K?(prpe8Mb%z?%bwrK$$GHaldvRK*S?vx7gE=u|1LNl+QW>9AH'
+    'w9l2`FpS!3<ftiA>A@{e;<=i%0GpRy(1yfmOsfAl8J)!G7MR24hs$djxRn(NchEAgIyzliw7BXIb$_EGFDrJ96-e6Nx1U#wLsMSy>REflXgegivumFR#pma3V-1MRlDO'
+    'Ti72NvP!CO9TTDYFD*%XR|9lnk`g#5firN$GB4sa)XU2uAu{S9g<+$p@@)XN^TIwV*g`vsre^bsNghKl`nEx8pUmKFLsPN&@qcRLjJYXQQ5yR<vhpB8`4b)LvM>hDjB~'
+    'he2~GY;bV`U%`zjXLkI@1wdlFOs=7e`PUIiIuaq5XSw6Yru-wbTv?(;lqKC(SkCGYvQ0EOYK=$__yUPV1rNieA>^q<gJBY9OnK#gVy;N7zPBuw`|KAA8Bb0+W3I-b<0W'
+    '$w36L_2e|Y5BijHT@&EfKHYBG=Oa>&m=z;dzMtuS`%2vzMQMo~H2_?4EaU7m~ot2)u~8C&E`#w^<DxVy%?3OozpGLC#Xlzhebp8(7?ngg6Z0k3AdJ^GZQ1Zt8olZd1w$'
+    'jYaZNzI?1fr}wgt@5QKfBGwmzZGwJUJvRo`A|<eUSzJ)>_%)rLK4yEEwwD}z4-iB$m8;Hsy4vmY(~j9eQhm+-KWe6!D&GSvv?u~L_3N57E2fK55M}~-~Uv-i3%&F;!SN'
+    'vc)XxsSu%Qg5&N568NYKH{X?K8%`#)IA^EaHFXU?!=B>jpY<eoBor$Y?#t=b4POMBAtMF8+OltB!3iwrRJV+%{DbJk2McZ7nn~e~-=2ER?%uCXIhK9f&RkD2`T-vWmz+'
+    'duvLSyQY6q5aF!~}{gT;iTT52W0cXf8fVYFBxN9#x*CBUZ^$JZUdoPDaLy%Tym=m0*QqN>8PNo=Xxg1Lta$>ck`l6*&vDwtS7tcs)SpQ|itjcfra8X%kE3r)O@>Cz9H7'
+    'O`1+H<@4W>hXj%e6&w^=1Js`3MyZ2ODf__G77>GafZtd|jf`K~s$W~ZIjHMPYlLgL%k?tZd)EJq3M=9h<TFiP!$jwd%Guq5#7{m%>>}R6?HXU1s)^sVYb~p~Z4~p0lXN'
+    'zgs-?swiGqMgE{4Exw>Q@~mC;NIDk2g547MKS9B`qgE~Xx8m)T$%sxg7?5o_mg0oF*y6n1F`jATkETC=E<nxF_4eR7(uO(zwLfQMv$Q5~5p@g+U~m!#%3uVE)&{a(U;0'
+    'a_Kiu{bVc@2e6kXeX^rtwgj|xSC^o1eBw$^a)P9QrM(RXVs3!@zZcf)WoMunJM#31;!?JS~0JbiXoMvC{Lk&I!F#WH5ikM0Xb_Ez)Pidy7E7t(*DAAQ%m1x^sUH{WYM='
+    'r0TUXcgsjRfs>T{nrB&4Gu?19a(5S=*;KfpKqKY2)H4&>c&Ct9iW-oguOaP%dtlZYcDC~CYfK*IQs7{=x(iXrzJ*EkT;rdl_cq_ax%#z7g&WOU&zF?lmnzQYKdJid+kr'
+    '7&2qHL>B1;Q~k3%IJ?)74osLTWBexXA+gJm{EJyAcXEiKK4HJ)Wy9K1wa;Pe^lT(wlI-6CR#25cxh!C3sL`^M0#AmqzoiJ;P0?e#vFpEA|L$qN-G$J|;TdBe%LkWgh1B'
+    'cx>o}XKO$_A~Naq=^C)4M)x=!fTFrYy&gwD;cGAkqQ~g*6Tfv&((yn7XjdH-DqWl>;VIrD_5U%D{F8qqNS;_~ClNcUp~AZuCw|bvLpq&GI;h>|n?D5Y2Dcx^*Hjmh7Y;'
+    'grL$<qS5DF_qp;o)SjlyLS+{W_C^qpV_hyr;IZ+u}`Q*@igTzQ0BGcBc)1r5Sd&6Y5hvJ76CbQq}kh>l4tQNq_NeUDc9?k!^W@DVD3gxwouV%NA{&RH+#O&m2lmPyPwF'
+    '?9_W|1R{(ed^Dt5U2_jRa^<6r7h|^BBLhw`r*TOkI?w>P4U0^*_y}6x?V0VY4S}vI6#RGWVce3Ll03=Hb|8^o%@e<ubuiyh}ZvIo02P_KagP1Y(gECu8BypJ%LQkWrEt'
+    'Z(3DN{^KlB6vc~5T?xHny4!J2NH+{d(@q>=aytO3dm7>T=6Y);OFwT{(J+990Os8@m_%wmyp`(a+!%{B!s-pgv>H$+jB2G=Moq{UxUO)>ikA!G-?2(xjBPw^*6W5t)iv'
+    'PfmM2i2Czt)-es{{i3;1e&otGhHZ&9EX`d4m|-{_NDDUAvx+;!xF;dm)wiPUj>Jfe>J3Xzu7~I;ELgu^U0|86E5K)n<nVa1JQ~P#D)m%@*s2eLSxtG_$lxYF&%LCZWv)'
+    'Twrw)y?FvhWqtXgWwOJ8H;X-}tQVmU^vi&|bjGnLj^7Oaj8tbtLdk|=Dp2>Tq^=NmltZV&=mh`p;9f*P6}eWwVZP~nRy$G!b~rrnzV@(9WLwxMJWnDSlMY5)-%FV_VZG'
+    'Z<ai=(hpQu%wvL$2WdK7pa;D$4qm`hd!cEg>`Z~hIqXOoIqK$yx$Iz7NUGefVBLmTBzGAbannelFdZjp}zW1Gx>N5IZ$6D7)yk5eF*Cac8bd#<V>L64a##R2MUW>(5^g'
+    '@o}!PDXJ(S&ICSx@loH#@g)@ehAx|HD1|Lt&scGhyoeWNti>rc3lIJN8*@QxQOQ>k?`XFU=uk7U>9V7ofl7HSpYhpbx2tYuLoF11Rf_HkDUCG&%Y$~$)uOH5|e~cqVex'
+    '?p%K5(H*9dm&yGA!Di4eUNAA>>ly0RzLW=nRb{e-;;SR;c_1w+Lv7~ii?Qls$2OM2AFB&I%gp_LyCjj-}MPUmlf>QgEcIo@uv<q@d&AM}P9BX{bvFQy`YcrP+QO<wYl4'
+    't$_SEK30w&<o&9Eq>)a?DnTCy(k{yIb&*Mr3Xf?Ja{dPP&Hdd$Q!Za?n8S(rP0sqOLX`b93u84%I}aY0&gHuhw>?`BpzNSn|l7rph*4a{FCmdu84Xv9;ux`A3`sF_MzP'
+    'R~vMrBnb5gobaZC2b~K@$5ah$Dw5yde%&(CvL@*=8a)4qiv2V|Q+y#F0F2am_hf`~Te)sLy0J}2mB|xcVtgnISS|-X1|m?NDB$Hv4U&Iz$E9e~846WZ;iwx<e4TV}p6W'
+    '53??6OLj0CmBx?_d}9QeY=c<^~?$Mq$l`q-7~n4~ojd9^_-zUV?KS7Thyr1YKOXS^&qxG4D)*Xn7%(YyuJd`;90o`nGJVvZ*pMbJ7X;Lj0|qZDXJ)aOsQ2D;FZ?W|LN4'
+    'e@&ALyl;|*V!%$t~k|D;?9XV%H|K6y2@PVa0?$W^%fxIH8``CFrSkFpd7&2f#K!|@?xiO&Lu|DM`G*{mf;Ffd_s$~M&X*1?Qrpk5XcdJ1IUMX&kTckw;c89=Y*ZWE6Vg'
+    'jX+d+gcKxxv6P$s-2DTg5u$}6aDATW9^<8i33_OY><F-S^J_ks5%tlUgEvYpR>apIoQorY+utQ_Q&{B?z6J{-WdB}y7dW8ENd8O;cw5QuLuTwl}x-S`TyE&Zql9Oh46F'
+    'wfYIPD$DFPe&Rp^@^rjvy&Sh=FqW`RZo#-~A^Q;g9_J;izdbx=sBqP>9UoQ#2<?waz<+FleZ%;x2ZA_6c^a;`r)wUOF=l=zt>AF$k%K59O|EN1C<yav-{<3=RqYTD=L3'
+    'NE2U!82C8@=7Fecn*>J+!DRB<%wHSjz*Rm*<H+gW&9GDVV_WBVVBGnP{Eyu_<}#`G&iY)BOB&>09S}Igf(gz-bbn*BfKa?|pZvE>FC7C|DDoG<Syvin;!mE<wD!7R8~k'
+    'Na53>Has9`!_It~IukV>G5#t-O|5V0a?L0l74yjr^!imJvtEMjQts>6?bZ$0N<?S)*)bCayQpE>y4#?fMb-qTll=)amOQKH9T9)<&fM{+v9skI1_t~P8G@sIKX&U+e4w'
+    '<aEhip9t6gUX+MMNQ~Xjz1x&hW4d!cMcU%l2QX6;*+aha+B*7$93ANdm@>RoZfR4p9U2<b#q-9P+0fd2>$twvn*(G<bN0uP|P$vD*O5$a;$cLqtPS|YcDyX!xkl6#M6a'
+    '#LsO0|08022B%KLOIN-K_mmqa#`T^MT^F_nAfNEi=BjZmsA0IXVZlo%Eg+~PL>}THjK?hoIxIB^bdWXnCW=sd~MpN&7Bul4RNr`%P${xE^4V2ix;+s0xb%%i;IC>6MA<'
+    '=Cg|66)$`AE6}Tu@ASXS3ARcw5_!!`@uUs7n?8XA|xip-1nRBEP_i^XeiGZ?A0734I^{kZwb+FWk5N-DKhZh8vatZv+1aZ1~xjeLw&J'
+)
+ASSETS['i18n.js'] = ''
+ASSETS['lang.js'] = ''
+ASSETS['msg_de.js'] = ''
+ASSETS['msg_en.js'] = ''
+ASSETS['msg_es.js'] = ''
+ASSETS['msg_fr.js'] = ''
+ASSETS['msg_it.js'] = ''
+ASSETS['msg_ja.js'] = ''
+ASSETS['msg_pt.js'] = ''
+ASSETS['msg_zh-hans.js'] = ''
+ASSETS['pyblocks.js'] = ''
+ASSETS['shared.js'] = ''
+ASSETS['showplayer.html'] = (
+    'ABzY8000000{@j-YjYgM)&8zu(OwhJtXYkASCTF7YDEcO$^>ImlEA4_ZB=GxdUhMnWtr(&X;HQcTNS4W2~-FPAu$-)3C1Mwl9z-~j>!k~PqLP5KE3$~?>XH)m%SKBmC;'
+    'V$&gD6mKHbgo5j(JWze`Dnd+y3I{w1#Iw;Kf~EI^x@_R6wHxk;>!8Ag;h3Nd$PmkO%aH$B=Y^cdah1|csHEATn>Vb&J2d8c919<%7IXq1@GI5XYZ$TD5pr~nDhxJy^oy'
+    'VT;Q<x*n9zcBD=L@qw_!_^DRb8^DWa>V=ii{h19f!*Kn%&^V;TDjh#tli<YO1b=lddsw~w8J3w?b^}uVtJ{uRJQ^*2x~_j$EiCY+N@)G%<b2re#EIa8?#bjowfr?UU;T'
+    'ZicCM6jcCZ6deEbx;|5!`4zq3Q4`wXW@0rm~H;6!oz^^%Mo7#2e10o=V&<|zkZRG^&b?P>Yx~|!;wcNnEGB_Fl0R{ktv$O{&MKvFk9n2hUnf^FwmpVu}6vWDP9&~G!6F'
+    '`yEZ9Z$dtnJq<iln4oTaxRka=AW*g<KVNOdC`xlQOARyW8Ywxm+$`YoUxS$60XfGDs7%?+~UHa2|NI3J^&(bX>Y!Z=2oP5_G;4N1QqRS>+9>q%dc8D}+h-r~b+;^KH6a'
+    'o3HZ_pqC7Tu4yseC&pqVL@@%#*-@Rf@&I~j9kfo`R~gK-Vvxt*K_F_(?|=pQ2r4H5mAr3M$`x~AA@L2m<eUKaXa%87!x{n;1unD6(dq)t24+LkW^n{|1^v3FZ8N`(x{}'
+    'HX=&<520$K`sShAf*8-XHWyJhP0CrZ`%a;dtwSTg1pi;3t;r4bpIs!J!#fgCs5!HyC`30-YD&Pj8E(L%y#VO}t)RI4Rpu_)1q*ekSFF{;!9WI1=IS{X@5Z$m}LeJi75x'
+    'u)0EadxTN+bUH7isFQuRm#fEGFzj!_s2PhDr6>DOOesfl-?(uQ}foTJh|mLnH-kqWU|8a02xCDEMaz|U_qvtlkJs!e~|CDSx<BVF4zsttgqECtcZj}zWxW<zYC&>RMll'
+    '}z|D3(ZS`2lW9mlZ1WZ36I+J$B4Em&f<)r5!jv#}&W)w9FZIJHYzx{$-Fnx=L1UN=Xnp~cft43F!Hod~ie{R0<CjwvlcSCdfv~}OcX>b3WtOx$|Dd%DrF!=W$z97%Ll='
+    '-MJ#Ah~F=@D5W>++Sk<4?bE@yvy@$LGKjvMU{f_>VYQKY!`+nbnQe#@uoIIX+jPoH?V#5va&RW^t`PBNy(F^%7Ytk=2+CNP}#F&4VrD;txw?Bi}SOO5_RXh)83Fz<w5c'
+    'kZz2ZV;c6?sSBV5p&k_zq8mTL#XB>EIAM)!YEuB#N<>?uF9kpWKNX(%37DxL*y-Z#{#|V4QNs3x94Yh-v0`$M!|v?s>9y4tFOeho3I64>2%-a|#`bD##XcozH>r`X89F'
+    'B8V*aM~eB5%GB}6g(AcQRrloyik|BXu-&w4F0d^z5~OSL96zn2rkOhAeHh|)SYLr!=HRO<v=QfsqM%(lsVg%M34g8Y?!5J=zHK%XLDYf8oR4Mm8w`U0La$T=lFhRRe>E'
+    '(RGOfCp^X0I-B(HMSWAqvimSk}+HKUGiIj8QKB}p{wai)rsR`A_6%(LEtL&BUJwxpIOWd33Z_ZO}W2k#cm)SrAs-Jj<UZ8bxGnV%nl@1A2yVv1@dsyb)lRJysirslrYX'
+    'H)x>Acj`dA*o3HmqAObk{KlgR2FoHcQ_K}wwsFAPt6jXt7o&9_0J3)#SsK6{C)ddr_GSd|vNO1QF1Y$I@z&Xs!cV3$C9VqXV^K^M0y+Ek>IP7j^*m>fIdH|gGJZpvfw+'
+    'Zg8EEEeb<tgRy`VP3pz}mkZ==*<9(4u}P_7qw$qP&Vd9;#d44ONgwstp>AL&X$QHWgupF%e;`$vC+fSRGFiem0G;4Vi@ChnTTY>qUr!7IQ_|one#+GCdeqvDNXZp9Gg`'
+    'j-v5w8eP;EU_1*cjgn`_BJ2v!C7dg<HxXfgmI$$@0fQ@2;55pp3mHdopFQWsZ3wg2rBZz+9A&lFV<rLfp(P<*2FguXkJ?P=jQKnT0s}orKX8%HWz1Pn1bTt+80jz<@-&'
+    'IflBAsLL9?*LUD#u?51nJuSE5Komg-js@zh)5)~L6bW6nayy#?Y*cneFsrOh(AlE7jTu9r-NYk2J+!`(Z>-TT99ZynrueR%Ea@Y?H0c6jaD@apvkU%q;9??c)C^Kf@>x'
+    'GT1TZ*G3BeumdR9`61I8wWrA=;7P{{N}w|a<(G-fA@bc+Pkj}cRxWkyPv0HV%3|U$?@L;>EZ4TvE(XtJ^1Gr!>gY@+I#Qe$D%F2hF3oxUVR6s9(?+Xhi~1Hb2qg|AAWx'
+    'D>8*n=Kas?KHQaqe(0d=-habTjQ0+C*xO?-#SHI4*X$n@K9)ess84rK`%ZFcnc<{-Ghac=oxL)ZXTnG1G1(Y7`eRO#LZ6W^kUp~C?I-qp;mpy^VZ*Cm?@o!?}_Gbx7@4'
+    'c(O0HTAxzA2SK3Xfj>slw;*oev(|yLWiwUPk)x{V&p9vG|W4AKrfJ!M*DWAK>`#)@O%rNfrNh@9@TJvaP`R*BdD~cdk9S|Be#i@ZJ9r=>F@DG8HoY>MMc6qj!IQ`1;M1'
+    '>o>RGf3)|D41_^e|3LWzMbKtamKk{7Z<3$<1bYo9ERl<=&z)U|S)2NfD3Y{u%*9y8QXu_?eNlU!y8E9%zD2*rR4)e6u`!z^Ga1jm(QmcG-+chi1}!v;_VDe$AAI#!jSP'
+    'xYBuds9hOzOZ%}TY|Ow@qfnv{I&P&N8(Jt9v%MKrBwgcMGs7S-oAk1ekhwB}s9L@b;L>S)I_;CT$rE_K9jS+ra(8Y`mFmW_gFyc`FjS<njDJUV}>4w7zK&0<<lVqQH5('
+    'M>^|H6v{$!|J@zAW!JpQA;b92p;uRJHU2Gp-jTHo_U3?L4$@g)aAO23-e&kx&glcH>a54_0=#m`(Uxa1I=9Ox8V{Zt+oxH3`#^V3WSorZWy$IW!kpm(8P0C$_H<9fRPV'
+    '>*Nn?S=-MwrkG?Jx6Kx$-7t;)}j~PA4e=QfacT6|R>FuR-pg7dEt}If4`*WAhNcYklY29QDzJjpDIDSN`SaZ5P4U7(@67d2X*_2C!!_RD`ggYh2E-i$kUmu+?q&+p}#S'
+    'ya-sY-CE72zsO(n089&2RVsA&3)+I<-M~7{fefyL1(2mg_TUA~+9%OX0!xw7kqfc5uwPPBii)(KECIk30ntw0WWl{UhBq>^|89*pOhWKS?h=Tp~?$^!a8zJIN#;XI(1V'
+    '7#-*g`DhWr;)I$MS{x-O+2DCnaVR&HG+>*l`u!=HSxsib$#L3DI7zCR^T|vs_NQ?FL&|*-Eb7F*g{~*d9q`i~B4N+0iWf^-Ju_;ZFo)>EUPU+*8sh7cucPG>bRVPn^?N'
+    'C{&C!|SynTU19P)+-v8iiq2+KMdj362K7I^3tpd}+}2l)#Z(}jb<f)R(SCu#v9WfO_?Bq8P2y7+yPREp#WWU-C`WWY5E1`)vdy{skj_9oJ4W^AR|CfO!#e?)xL^LR>xC'
+    'E9YB96KiUD}E2n2aop`N$ja{zkv|Jo}VQ>3px3fGfgUh(xoxtz$|&ZR8dmQ;)iZCel8tHlfdDYK0dxe3diSYYzc^?E*#+Q?<`)eqR&ttQnhx4_F(`^YMO~g4NDld(ZFi'
+    'De@-io1c%T@S0IngJ)O*z=6>wdb+`hh8k&R}7$hLn8S0p^EBtQM$rXtK?6cpZiMqhVIM7NN(n(I7$exl*%%;W>9{rJJF&FF(?u|OEEs84`1@)@WJh2anty341U=<;9FR'
+    '_vLb0+T?9`khrk~>l$vm&V%$sF7>mdn6N<#-sYtCd`})f^-#oO;c07}s&<EvX&4SOj5s9QqmC%dl1sB7T6=W$}zb&X4z>7Z;?`KDfIZ;yr*I0UKS$#4P&cyMX9Ck0#4a'
+    'glYAWNiYQykQ7#>!$y)2Wu|<x0kBAxoUAmkK*)A;l}qz|xwHyeYr+#!O`{B8b6bZEHU&FR0svn(&cJ0GFT%FzBun6(1TWY)IZo!wFaXyZ$U7;7kOc13a=89jrNFU>u4)'
+    'IkH4?(7$E&C)R#}EaR^)yF2?<-vkadc(9C5aF4X)s#4tTC*Y~!Ck{&__(Rh!5-U&uucWFOdDV2&UIFFKdto-2%WPy}@4B{FYRlbQ$B!k9|5f>Ia$+aX8{Uj!x?VAX6>d'
+    't`u$3o^)>wb9B9)2hG^#CE9()i&;I7(kM_31OlmKhAT}fpwNBsglf(JBQj-JjqbhSqPaF;z(Zor1%09Jn2trku1f~myjUrW^Kw59rTaNe2HMh;fR=rSE>Yxd*KlgI1Wd'
+    'H8<i79{5b_E)QC}D0=Q~qu?pE#dLJy0yEe##U~lH!36{^1CEN;Oz>u|VGXc9}x=u|vh!5_tPzEjL7f9AqU4WkI67*Ed3Qt}e@o&f)0|6nX090z-ViCOHY(O$fx3y&KMf'
+    'JLg3*p~o$N;&~(_pFaG`>#g<!$-un2e$kLtXG$GeS|>uff%u$~$OM%s!r=st60(scDs0P4U|#j*=N*+aq!tMk~t-X(!#7(T(cazAY<VncaD5(g%xK@;Q=YkQM-A`~5^c'
+    'kR=v)_!t#l7V2Q0AB%So@pJ=k&FNbY=A0Aoo>Zy!I>o}u6FXxCHXQp#YHouEFLYsBI&DT2P9|V-oFVG%v7tfkO=c=ve8yT(T!kk=9kT<JmYM@B&1Gkj3kO8K@%)%fg!Z'
+    '><cM`ReeExIuS8qxlr+^2x{#zNd1gT;Kcu((t5^AfY0xmb@nWR!_4l*sY)Tu<}0B;#ZgZWSvoZoovg2)-rrwWs?K`}JNB`4|y*g{k>u|nn-Vbh*gKR{WM6c00lnQt!<('
+    'w8K7p2CMecm>4&kzwZl0a)1oq1hk+00'
+)
+ASSETS['solo.js'] = ''
+ASSETS['student.html'] = (
+    'ABzY8000000{^{P-EJJW6~6aV&{GtU0n4)dS65zbVarnNKyqbCbuSC<%$Z$A9CAW(Rx4jQMUf&v>Nt(-plJ#x7iq1aKS0n1Nr3id-$XCaJVMSPXLe_IXV<zaU>F+m;~{'
+    'x|zH<(@bw1ItJI;aiTqfHs`kzUzy6aJDBK!uPv|AZC&f*?77TkJNxODkuRE{d1!FtpeaFlD~A{J}qKq2Z#B(ArfKwreL>_09FC7j@L*~VPL`YMWW!bxa9xc}zuZFc(PI'
+    'ZKRIz_xZDwN}DZOA2+!49NA!x?>5p2Y|cu45aJPiXXZZTZ^Jr!cjXqIc}fx=LXYmC8Ez_$*o<Fr0(h{?A5Xvm$H3#@8=ITX*c%h{@%eaHn&?VVWPEy>rjf~eUw-@rxi='
+    'M<I9eB)}u^VE40E*zkm7kpKPc6Y^?-j!-~`Z5c;nt?6w0bz%VH~1{N)m$F$-P-~R8L57@4d+VSopyzS{Df1r2Seh#tYv8=&Y=qBgt+OT<4UbAI$u9!&HqgZG8hSc$4RH'
+    '1qzNk9>jKsD%5Pme%}$eIxQu{Kbf0Ex%)Q*ZBsjF>m@di1d1Qn=v>OTe<O;dxKk49KE7cc@p^=dwT?FC3ch^wU@DHvZLG3A59vE2M+>U$Q$O>Hf_i^t{u*KVuKHL2J)N'
+    'T}IR=pR+xli=+lx2^SfefG%WJGP=)x=^4*|J61oh9G0UfL~_%mK>Ae&BkeG%M72-<{1LnDHyhcFmyV6T9Lz`CC6MVm+%#AzxNXLTnzS~>XXMxRcShb@!KZMn6c^yX)CN'
+    'y@j*T`y+J@9c?eRCA1ObfIHDU@iIv$1H>5H$~Hdis2@#RLYlIaBYkD>{ccJ81f+K~*c%J}iaGjZTo?D~j#_B*zF?0Q<&v=}_FZZN0O|4%>omhA!3m@~kJpRvco6Qf7V{'
+    'FQ26Yx88rDKB5T9<_%bv&$E+&v!N!gg`>b)dil5(^uwAU-Q$~X8kZ6vr?t%Q2g2jvFSOJ_yq=QtE0J@%OaiZXmZwyFK|FBB&EvFX_h4gvlZLSD94H{mx1@bVICev=3Nm'
+    '6IbaGQ{AU3lMjB$Tc2XE{5^9?`YZjdq)|1cNTNPHkUA*RE3W7U6{Wp6sJRwhOzEBF*DgC&FZsFH5e$KsqPCJ+2;d}mT9@ap=LhcQ}?89OeIWVSv>ngy@J0IXQGDbAzQ}'
+    't*DOIf$X@8RZ37{&{h8;z8mWvDRxH$2HX8SwPo@7Ue&(HN=8nEf}Efv&I^fQHd@O(0j66^f-I?oq;A!T{}ZgG|VDLD5R$F(;Y}q=?`Dmu(KH0;v;BZOdZ3<wlR_*VJX>'
+    ';l~?8b)?}5N&e{9tXwhYF88oxn(t6sykp3c6Z_pe*x6=l{=y?KLzcig$KNpAU7bGpBgPBeiJ<_ArB+{bxr4%7WZCe`%yX9H4C&qmhkXCpIQjcc#zz(^FC3#v5B*Z0Q~T'
+    '40zjz!&j``@)TPWw^B_-bCGtNROAe0Lg@q4DBDy7UL;}nq}-_e8FcpOjf1b54kcEi9M1-chEf-eU&`m8B@@qn26$_*_iB;AvvGG;7o!xPthaSjHUf`OOth>Rd*+=KWKR'
+    'l=pE)mUW2nED-7Cy!BQI!((#O?2ZXhm1k3mm^15!&H-W1j##8zJ{bkXQ;NX4qmFSuD?w)FT1xAth$A?)%`(IA!my$<K~#$^#$7*o@9EI1gojK`muh9#=8fBQ>Pi{_dU_'
+    '=)e}DYGo(?&u`PuoS-#zhx$5(9#`r2>!@$IZzB<nCHmQRufk-=rbR!hzDU5=tVu#fZkXm1h)Wb8iduOObCKl{hwLx>W9rFw?)#El0@D~eEY2GKy7yns+@tb}B^5gFoV6'
+    '^E7pBJD1W&tWMI#R^5OoZz`TzE<$vjzNxvq)7)GYH1|$oGM&>j^){@)b#}a7123NcB(uRx9wvDJZo&3u=jnL~o(@vxVrFZNqGxo!ZR-Y2x(L7wlmnoTEmH&H+NP;Yn<G'
+    'z3OWYF1*Hsmoyrc?drndQ5>AbyrE%zy@}afu(q&gvot%vBd7*1J)_0huAlus8lKUTM(by=u;@Cg`4t@PaIed!Ur`r`gzrM_(iqA|TZJ5_{YM&07QBs(hp!Z6`3bjSOIu'
+    'h+oc`%+w%h1TqXHXA&J}iCQ&)6Z_EKkQskX>OHHO7je+N`SuPs*^T7DdC^{xh+Zjf67%a9huTe`qf0Ozlc8PiXUsNJu6`U-1l71TQkwufTe1`;@w^uYRBPKm{d3FMnl3'
+    '??C6o=rkFgo!bLEL+0oAj60MP}pfHcVTi_T%zjvgcfT|S_(HEqf2!j!m$l{^ncCETBOrZWYk7xb5lAmH>I!3O(<@Un)i8Gx=LX@hP}q-WDz@EiK;d&5f+2(c#Yb%TV0;'
+    '7UC#%%a-JkYb?I+*6Tdq=KI|G@sAR3r&C>ERdgg^&Sh#f6GE!J(*J9K>Os7UXmkag!%dfBx#=-^-6jQ0asi^ve3(XmFgJ&g6Zj{Whv@r*I&;ygrTpkP6&zYa{z1GsfoY'
+    'imWTIOcs)t~&OYA@LN=9Ra*Wc<d(&)>nj_OSryLG#*e;C+}m^F+!)F7$!eEWp#wS-2$K4`fmq8|$>LP|Fe@Sk|bnycKJy&DxLB6mHz;+)D9jb=hJyy0&^XA52lu6alT&'
+    '-hgN;eEh5_MEAj<S49(%<;$z6JYK__X}Mc%g@0TazK5p_S)rsX-wP7mSk@QDA-UU8e1<l}lR5fD#s?Bq7vG7a)f*9|l^A+jVvmPisqY4dCrW2*2|K=yP{V&^aG|LRZ`b'
+    '6;$%Nc%NES3l6o#7?85l~L6I*Tgw+V<1IBKb`VWtx)zS-Kwz0OUv#v!n31!iST|Kz>4dinB?>xTOYhHGhNEDP3dkR8#X-(eJT)QM8(hw7wM%WJuRWJjRRpxk2Q9zW$gu'
+    '8X}H+@sWaUbokjuZ_^V1~M^xg()@F!m^*S`>IcOqqa5nZ!r$rQzt-KbWkh|gruI?4PT+b@pk~<KZAc-yo7Dmlvj>e6Cc7K!?YjPqVvNit&VA9=|ftu>=^S5Ly*@AzH>{'
+    '!M~Cy3R2v(SJ7!IcPpf4+iao543_sPLgwXFAi{{1ZO|@vA7!t47L88T<9TosBJ{Ul<2$3I$hq{GQT!C6~Q;-$^3kT*!`n~4d51!4J>cANQ00'
+)
+ASSETS['student.js'] = ''
+ASSETS['style.css'] = ''
+ASSETS['tni.html'] = (
+    'ABzY8000000{@*?&2HO95Wf2<wiE)`07)+?QI<$qK<YZFizE(gr}q`P6gMHc!g6KV5d`#9Ag5e<?>WbwdavIkPtZr`?2?iwQjUWjOqsj0voqg(^TW{(5fA14jG{zl>3F'
+    '1`C?)yy)QE)v@03L2QAQ;}VM0Vf<*6~3u{D4_$z)2$Z!Ug${tA8l?GJSG=3;bQE{;-`e?Wq!r$!;~Q(7dHN&_W=#;3-yUb4fYFvbTX{W3o2gl2~?XS`sN@!XHu9gPB(!'
+    '-YN$7A%s9?_hkp2olPsiPSGi5V2yGl6!xW^6<k-D`2^#!lJh{mxZ76oURT!3D4+bx<6VhkLaD>4frh;amp8d!lH=g8|86I?*jF(A|`04b%Z>fXL&$UHq9+2X;%0lRW}D'
+    'S5=AVZ`rX?Eb-~^#nfWf5Iw9eQso?WG@&$<)Nv)~+g+qrS6Jbgbk;uc(5H>qb==8k4*})zjI0JNopB+_RAUow#zKnS;t%7}|ewdPMcGw%t?#ztkhr`>2>A=-TrsLw--O'
+    ';L(yc20l-tB>W*Y1O~=Ym+E1r{Z=LyQCPj|;yO$F$#{1d`st@q|PG4n`O`a2<lp0dX|EZ&}J^v1|jj5a7LfXc*vB@P1xM7T;STTnN5bsIAsIP%$I<a>7MKg%6gYf~PDB'
+    '$^}aSHZOeT*%oIIa=@Kn>!V|P0DRr00miEXI{~j6R+iCOY#H|K5es+JcR~NER5y;;?Gli;N)2v*vx9iLtc<i$8cW}$8Gtq6L_|$8ijvb{h~zW)O=`5P6K6Uhhn_h!-GO'
+    'Njj)Epm=$42>%L?z08i;9t)`$(-h?T5x087)cd*GevdWse`$5ifR<j$({Z+HSmHZo@I9a5Mq5=aXR!WmLXL(PF5<eM;SNozvof<o@8xF{QyN|NVPG!fH?;tDvdVRLZ}w'
+    '_ZtFouHf4Y!`<X@tah46}TOYv8mpAz`P3N*$0)AGY<G>Pt_K$6~vy|H(eKk2vPihb><P8D&Qdhf$fE)vj*GiYV<`kk4mU*&1iLGS*5~Ik+B6~gH{S0{Qz)UP;Tj^GHlI'
+    '0AUD$aS(O+}aP0Q?P)T=^y<y*<Cy!rWvAYlK220FtPf@#7({L4NxH_USE1qr`Yiy?iN|bt7fGn&4@5{IWLbl_@0y(j02nfC?d@`53+$);|sspudAm7zEx@F_&5|?1rKw'
+    'KPld&u*it(%A<YxFa8^QE?<w9j{ryTPLj*<sXTRUSvS+?U$5SlcI!;=9vNBG;kqB*WW&62Ry{*Hy-`v8N0_Q~iCJ5ix~=q&c9VtKB->bEkffNygH9f6lCo=Um%tp79*Y'
+    'B`M6!($>DXWn6cg^H5k<l`-~QOaY(e=AhR*!TZlvo63(Lb@6X8v#0CsaKp`JGE@hVEtcQGIoIydOwkJUY>#G-#nkS@UJ0phI|DefH4)hpB9>JUY)@&~&3wD7mbT1PK_g'
+    '<z%ps2G)T}~kR&hV7uCr9~+Kz6A(F;oVAX0WBPj{lhen`|o-D%bdW4mA{vTMd_rg)p~*l{Oud_vmAxC`yhgNX?WG9DalK<O$>8jfS6+Nb)%x<<|Rw{kV=Ot_Rh^Hrx^*'
+    'NlFBjBsG1qR&Y@?1saD0~eXR_wB*zU{sFD<I!<BgHL#L594x3@>^0M7M&U)%;3l6`?$W&YwHIiKuE8u=@B;6D_~p{r-qs&jdFe;9m9ILsc(hpzc%g+Hr0BQ2FCc|)7j;'
+    '#bM(_WdVBHe^5*$V{r^u_mv7Fm(XSU*H}B40UDxz#8(<by#_cYali$vIWucy<c8!MdkSZOCJO202&%dLy1o#5z=R^WhZcVM;*=TL)t||KZ`7d-uLx^*MB3d9-R_9C>4T'
+    'T`mP*;0yf!58#*tnqSYHZc$D!S{FG%8;%U%!3$baQcYartI65o3kz)#b~p=dWKs*K51LMc4C*u`gaQgSJpEtJYI+l%l!>7*7bP^fMlTK)3ET1iKdLQSnJ3J^Zzn%dzW`'
+    '!*x4=058xir7TAeUqV50^v~bu422|n_#%jUxrXA9uMZZXU^9sd5yEGx`V6+;Yhsq`<K2Dc4DxU7hdhG@V^5&Yz~}Ba1fgLF8huM*L1dVGOF-tVv3;xy22fai*B|@`{EC'
+    '&8=nnt@'
+)
+ASSETS['tni.js'] = ''
+ASSETS['watch.js'] = (
+    'ABzY8000000{?wh&2HU96yE14PNh=Y?bRfu2#G{#7nBNwDo~1G5k;zFkA2OxXRMj=y$R`EuwjElB@iswqzfb(9)O=M_f7f&<PrGJjD4>gNTsTCJ?H;B-#L@*+oX@JH1p'
+    'I|TG1{UnQ3KR<vK}qN^=}})G1nB)T@_sNvjvsrp8r<a!FQNaxA%Mr0op8Zf|dSds=8y=a%+K$pt-5+c??VDms<<F!M?-9%&OVW(l2b5e1VOw7uEK@{~n;R7*$m;ns>$x'
+    ')|3ms0xbbupK11gsNoWaAR3_LUY_0={kd;d$e4~S`1zv8Qp|n90(34KD%9?_ks9=bw0;MyhvyXCBaewfa)6h&UEsBLiQOB_tjUD?$f<@IN=ap*ZHQbnLM>|B9uIFIOb_'
+    'R^2sGbISFC&%C_3dcvEIyIID#6*2Qiuhfbs}n?7l@cGJEc;Ui8aLH2&yT-T_!v(wKIBDSu}rE-=_D72wC__m}A+Q_(QD;x~y)-4LZM7}B8AxyZPQ10OtLUgK4vsvt*I6'
+    '=qrU2+1)go^sKQYC*H5D?(^G?Ay?4WD-?dKTgTHEo>my&TmnxP}<Y2+0@$rS01wueFuhP#nLaf#P|pEFmIB!KJE1G0Y(~*OjCqtu1&TRW+$7#VA;|Wf%7zGWplY<tAM`'
+    '3BbfK&ZUuNLgj?)#5<nQhe!wq{xupt_9-gbd4#V@RXw%F)8XVAygd)}4ct6?MmSLO@C#t~4Dgxmt<BfW1_Jx*0ra*>XvP>brrmW24<;_@^SCyqb-u@C>Lj`-F*Oeae{i'
+    'xp6KZwaa=Sk{{t|$Q0+aZGa;B0tj(hE(!up3tiD<x1Ky#lCs|npbN{~gNJN0H4UgHfO+NpNh?$X(E!kaCVwOuFMe+O$Y5S4}Tm+px}As7qHkgv&tv#P|1JwVx^O6-uXu'
+    '6vX`Y{JoveKgum^&(0(zGjv3>EeX?0pC3|TFE#}J^uvYo-2c&{k0!Nd>gUu@(N@1R8>vvnU!o>k<CUk<N0=nV$ZY(6g3g-qvNRGxLMi^bl}zC$&k&4ZbO=kgw_iuy-`@'
+    '25X2lK2??Z)=o!w(p1<hYobk)U44e_~$X!6`cja;@#aE8iXRG6Sun!3GsIc<`5r*pk?H|n<Tl<{Cu!)oYJnhd#e@-!m*9G&t9U)3#)4AWdrEmtjq2|nAck6}6vaHmnDQ'
+    '{N(WJwH~?_7=PrCDA1RU2N4fX`6a=$-Hb#C<|LD^~*}E0jiAHMSRsdieC_87SdpOw%Y@(%*m3&9hvb3a1}cCo+%kCQE9b9&J{rD!IXdw}%T+r>!0F_N}Xw-W^0ofdeqd'
+    'dS}9B<~2fV;Zg&-Fna#SN2<{A!gE)Zp4!^xarxgaKtcB}7$aw$HXibRv4mbMH|sUUF|XWdY{QQ9)U-k?#$~;a4x_0y7Fd-^VzWlND59gyP;8zfhVE=RbORYxIX3sm&#R'
+    'wbP$AXoH)kYxl}%R{-s5qa2amz7%4>e=-`in;Zup05<mB@F`(LP1oO?mMR3C#ZqNp`*;$XW?@9reLbh+sqV38U%&bjFsf#(a~7~9M9AHJn*s=-@_S4$2u7-MJ8hUXJw{'
+    '_3aS(KL$=TYlP&E=}4r(hvXT`L7qFD?C%^=oMSDx@cD~VU9d)%a3DL57ys(18c}rb4Bc*@sXp;^B@2E=g;RP@i&UDd+TtOc1Wy-g-J8%@1K9odYSHwMIhgw0nFymG5wA'
+    '_=>d&Gz|{qe*O72|_j<<oEw}y!2zK6s>k0q>'
+)
+ASSETS['fonts/barlow-condensed-latin-700-italic.woff2'] = ''
+ASSETS['fonts/barlow-condensed-latin-800-italic.woff2'] = ''
+ASSETS['fonts/barlow-condensed-latin-800-normal.woff2'] = ''
+ASSETS['fonts/barlow-latin-400-normal.woff2'] = ''
+ASSETS['fonts/barlow-latin-700-normal.woff2'] = ''
+ASSETS['media/1x1.gif'] = (
+    'ABzY8000000{?UObhEHbWMp7uXkY+=|Ns9h{$$}~01D`U_#hbuCMF+725SHl0yIb~0000'
+)
+ASSETS['media/delete-icon.svg'] = (
+    'ABzY8000000{>-@yN<&k5Ji7wG^sITz{FV@7m-%lCS59bk&<{U*_#(K`TQN@bX$z(bvYMkUULucY5aW!<QVT?TBnqXWQ*Ig*M^9+C=mEE^c({khcFM9w7<Or5~!Ug_yj'
+    '^4&XHHmbr{Eh8*=5h+hN<>Pm$pq@L+0ErJ;wi7D!dTsFblqbrdTlF{{cDD<?%woCi*_^lokIbt|d|fwlQCESRHT$v@)IO-^v0a<gdJebC*(dNC4;ER@tNKC|R*D&-mf$'
+    'N9orlPMX1x^0#}Y5xG&^jrKp0RR9'
+)
+ASSETS['media/dropdown-arrow.svg'] = (
+    'ABzY8000000{>-E%WlIU5d0NHuXqjEF-~P$N_%xrz4cO|_=V)emV-j__g!!vRV(AsYG;@opg5g-Vw#fH`r0nvf|5pC9Ub+dz4Zw8E{E}WD(PVD{2Is3IdBO~OCL+ld5j'
+    'j6IMdjnq(Xwi4MS`C!Im@!wWZ{2TK6_xO3Dc*K|umh71r3Xt(s+;o5>v`y)2U};<a1!WSaHf*eh-Xf$CY?fne5;;K3xM=?)=Of^qx=6OyGMvN{KzGY=Zc4GRzyQ4-3Ug'
+    'IcBDLb3p>1rN?1@)g!Lj>PqjJfw;VNE2*lkYtR13Zyok$b0~l?d}%oBiB9h7bTq;$CAFtM0AqVxGLiQ*Xe?%!VA)2$Ze93E+R}>3m?^=!t*H;&mlaLdk&i{!k=v+5fNX'
+    'jTrvJ%&19`0QOv{c&n)&x@yy$GT?mU0Ui|<VXp=WN0ssI'
+)
+ASSETS['media/foldout-icon.svg'] = (
+    'ABzY8000000{<<I!3x4K5JZ1vS<h|OG!`pK4uUuR0dGQUHV|#Gq1(?lVh_WE;SFQwCBXVh@7W>eJe`yhky@I1`~;<mNEHKthZs0J)COURgPh0JAwku(1X~a!_L=|AGp6'
+    'KlM`nL99eO)GGDGk1W{y-fWuOZWEwLfGZrvS~x4%381%=IdN|pcs00'
+)
+ASSETS['media/handclosed.cur'] = (
+    'ABzY8000000{^YfAr62r429u;Lrl(L5KJPu0UU*+a1*Y=Q6>;bB(8KR3E+9nmo{md6g-ZUJb{YdK@D^&sZlwtl9?y|HH!#;CS(&;d%#efCf?c|n(6byZ#kmLY7HWDQJG'
+    'ccyO-Uz*v$owzuCM-0RR9'
+)
+ASSETS['media/handdelete.cur'] = (
+    'ABzY8000000{`ugI}QRN5Qcvq$+lY<V@W0!9)NNSB6~1AiC5t$78aJ?U>p`B#Kfqv^$%Z|kKqvj4F%^$3^2H8U=3g=I3WlM7E3f98C!{z5|~*kMhJ|5zRSFfmKdz>-TD'
+    '}sX`<M-pPgvi?=S8B%6Dy=se6w~99}x!xGvheBkex_JO7$V*a!#atErq6bC#Qv6-*_U_4}L$=JT;0zX2?{s+0Z#000'
+)
+ASSETS['media/handopen.cur'] = (
+    'ABzY8000000{?x^u?>Sj429wUKnR+MtB|Nd$rg;m2q|HNjDk{7GYSO*P(>8zE{{9vJnO4$*@gszwFw0o6HrMjRvIy?fAQXv?gY7%2Rtt)bn=qksrQA)EFY++$c%Bvkw?'
+    '3%DJ&PA9Zh&3<SpxM$waeT32uNNf;?t@#sB~S'
+)
+ASSETS['media/resize-handle.svg'] = (
+    'ABzY8000000{?A}K@P$o5JmSr#bn&Wlvb?<SeSSd5s28DmK1t>X=98FSAX*6CI8E5wveBppA@<nUuVu!N-Q;O7%dk>#EXI8jJGZ->=0&e(q+gB2?#nUB>7u(+wbl}P`I'
+    'PEzP2ZXDUQR#tbho0C9Rgh_XcvUP_V-hVJTOMEVfw0hil1K@kigYrunCD{Ht?YTGqw7dIMP@jzHP~000'
+)
+ASSETS['media/sprites.png'] = ''
+ASSETS['media/sprites.svg'] = (
+    'ABzY8000000{_)jS#q2(5dEK1bjekzq>4=lFdhRwK@LGcEHxmeBzYF6a`&_}8)J``eCCH%)BRqrg6wHG4zS@;^^?d6^#TH1R8!rHHYd-zaZ>_Hm!d9*N${MAi98jHOl?'
+    '{~q)<8Ov|cZLf4kj!Tjou&^}`?teDol5VoG4!*SgEeL$clx=y>0D8ZBXjYOw&wl->^<^nQ(TG~a2zQVK11zshRW%IR6u@EiS_ei)V@FrCN6pM_USIc?R<a);p`QBzt@D'
+    '?am7eBhPlb#VjJG>!GCI$o{DQm$?gHj~h9Q;z+xUxF%yaut_-b2h2|1;f!`t<5V_fm@2Io8%J4zOIKu7Fw37o3p2BY7H;bG`=bDQpUmWq`S76O9*GLhF<WhTra`)>daY'
+    'q6&ISzH!)vx1qOn1@a-V%NF+84`Z_0<8O-K*HAMouoZ$NG?b9z72HzSMl<QJ=Pz|NRg*h~z0J8oB${gy&Rzya6_mPvrizWC3dGEyz0~S~jMus3vz652l4Qhl58YKvvMa'
+    '_JhcGjN2r^O+F!xO5R<cJ$;jzg*W_rL*~{2>2rsYaS@JrSJmfE{TZd$FBrn3Ce#9mUJQ9y8wnjx#>t>}FrJ!KM&85rqvT&_NX9!8IqBVlgm)%N&<k{iv~dS$6%7>&9m5'
+    '76ymZY+iBjIUovO0VHa;vT|?5buZ2ZncH)!r|M;eUnhyXPEA89B%m0fLIxV7mlQ6Jk;iWMotkX#<f{o{zeWgC2OXhfw~X{7TjJ0#fX#cx2X?W2x!7Z=QF^1)3wva8rd|'
+    'RY8hW=q(0a&y=JBstq``+-+_U#$WafWVEdBx^Rb(OW1^@s'
+)
+
+
+if __name__ == '__main__':
+    main()

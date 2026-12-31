@@ -1,0 +1,7 @@
+<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><defs>
+<linearGradient id="lgT" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7df3ff"/><stop offset="1" stop-color="#22e6ff"/></linearGradient>
+<linearGradient id="lgL" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4f7cff"/><stop offset="1" stop-color="#2a3d9c"/></linearGradient>
+<linearGradient id="lgR" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff3df0"/><stop offset="1" stop-color="#8b5cff"/></linearGradient></defs>
+<polygon points="32,4 58,18 32,32 6,18" fill="url(#lgT)"/><polygon points="6,18 32,32 32,60 6,46" fill="url(#lgL)"/><polygon points="32,32 58,18 58,46 32,60" fill="url(#lgR)"/>
+<circle cx=".5" cy=".5" r=".3" transform="matrix(26 -14 0 28 32 32)" fill="#0a0f1c" stroke="#ffffff" stroke-opacity=".85" stroke-width=".05"/>
+<g fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="1" stroke-linejoin="round"><polygon points="32,4 58,18 58,46 32,60 6,46 6,18"/><polyline points="6,18 32,32 58,18"/><line x1="32" y1="32" x2="32" y2="60"/></g></svg>

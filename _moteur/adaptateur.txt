@@ -1,0 +1,116 @@
+# Fait tourner un programme « serveur » dans le navigateur : plus de réseau, plus de fils d'exécution.
+# La page envoie ses requêtes ici ; le vrai code du jeu y répond comme sur le PC du prof.
+import ast, asyncio, gzip, io, json, os, queue, socketserver, sys, threading, time, traceback, types, http.server
+import js, webbrowser
+from pyodide.ffi import to_js
+
+SERVEURS, TACHES, FLUX = {}, set(), {}
+_dormir = time.sleep
+time.sleep = lambda s: None
+webbrowser.open = webbrowser.open_new = webbrowser.open_new_tab = lambda *a, **k: True
+_log = lambda *a: js.console.log(' '.join(map(str, a)))
+
+def tache(co):
+    t = asyncio.ensure_future(co); TACHES.add(t); t.add_done_callback(TACHES.discard); return t
+
+async def deroule(g):
+    """un fil d'exécution transformé en générateur : chaque « yield s » est une pause de s secondes"""
+    try:
+        for s in g: await asyncio.sleep(max(0, s or 0))
+    except Exception: _log(traceback.format_exc())
+
+class Fil:
+    """remplace threading.Thread"""
+    def __init__(self, group=None, target=None, name=None, args=(), kwargs=None, *, daemon=None): self.cible, self.args, self.kw, self.daemon, self.name = target, args, kwargs or {}, daemon, name or 'fil'; self.vivant = False
+    def run(self): return self.cible(*self.args, **self.kw) if self.cible else None
+    def start(self):
+        self.vivant = True
+        def va():
+            try:
+                r = self.run()
+                if isinstance(r, types.GeneratorType): tache(deroule(r))
+                elif asyncio.iscoroutine(r): tache(r)
+            except Exception: _log(traceback.format_exc())
+        asyncio.get_event_loop().call_soon(va)
+    def join(self, timeout=None): pass
+    def is_alive(self): return False
+class Minuteur(Fil):
+    def __init__(self, delai, f, args=None, kwargs=None): super().__init__(target=f, args=args or (), kwargs=kwargs); self.delai = delai; self.h = None
+    def start(self): self.h = asyncio.get_event_loop().call_later(self.delai, super().start)
+    def cancel(self): self.h and self.h.cancel()
+threading.Thread, threading.Timer = Fil, Minuteur
+
+def _init(self, adresse, gestion, bind_and_activate=True):
+    port = adresse[1]
+    if port in SERVEURS: raise OSError('port pris')
+    self.server_address, self.RequestHandlerClass, self.server_name, self.server_port = adresse, gestion, 'localhost', port; SERVEURS[port] = self
+socketserver.TCPServer.__init__ = socketserver.BaseServer.__init__ = _init
+def _arret(self): self._fini = True
+def _ferme(self): getattr(self, '_fini', False) and SERVEURS.pop(self.server_address[1], None)
+for _c in (socketserver.TCPServer, socketserver.BaseServer): _c.serve_forever = lambda self, *a, **k: None; _c.shutdown = _arret; _c.server_close = _ferme
+
+def attend_file(q, delai):
+    fin = time.time() + (delai if delai is not None else 1e9)
+    while True:
+        try: return q.get_nowait()
+        except queue.Empty:
+            if time.time() > fin: raise
+            yield .012
+
+class Transforme(ast.NodeTransformer):
+    """dans les fonctions choisies : time.sleep(x) devient une pause, file.get(timeout=x) une attente"""
+    def __init__(self, noms): self.noms, self.dans, self.fait = set(noms), 0, []
+    def visit_FunctionDef(self, n):
+        if n.name in self.noms and any(isinstance(x, ast.Call) and ast.unparse(x.func) in ('time.sleep', 'sleep') or isinstance(x, ast.Call) and getattr(x.func, 'attr', '') == 'get' and any(k.arg == 'timeout' for k in x.keywords) for x in ast.walk(n)):
+            self.dans += 1; self.fait.append(n.name); n.body = [self.visit(x) for x in n.body]; self.dans -= 1
+            if n.args.args and n.args.args[0].arg == 'self' and any('wfile' in ast.unparse(x) for x in n.body): n.decorator_list.append(ast.Name('_en_flux', ast.Load()))
+            return n
+        d, self.dans = self.dans, 0; self.generic_visit(n); self.dans = d; return n
+    def visit_Call(self, n):
+        self.generic_visit(n)
+        if self.dans:
+            f = ast.unparse(n.func)
+            if f in ('time.sleep', 'sleep'): return ast.Yield(n.args[0])
+            if getattr(n.func, 'attr', '') == 'get' and any(k.arg == 'timeout' for k in n.keywords): return ast.YieldFrom(ast.Call(ast.Name('_attend_file', ast.Load()), [n.func.value, next(k.value for k in n.keywords if k.arg == 'timeout')], []))
+        return n
+def en_flux(f):
+    def g(self, *a, **k): self._flux = f(self, *a, **k)
+    return g
+
+def charge(source, nom, boucles, avant=''):
+    arbre = ast.parse(source); T = Transforme(boucles); arbre = ast.fix_missing_locations(T.visit(arbre)); m = types.ModuleType(nom); m.__file__ = os.path.join(os.getcwd(), nom + '.py'); m.__dict__.update(_en_flux=en_flux, _attend_file=attend_file); sys.modules[nom] = m; exec(compile(arbre, nom + '.py', 'exec'), m.__dict__); _log('boucles adaptées :', T.fait); return m
+
+class Sortie(io.RawIOBase):
+    def __init__(self): self.b = bytearray(); self.vers = None
+    def writable(self): return True
+    def write(self, x):
+        if self.vers is None: self.b += x
+        else: self.vers(bytes(x))
+        return len(x)
+    def flush(self): pass
+
+def requete(methode, chemin, entetes, corps, port, vers):
+    """rend (code, [[nom, valeur]…], octets) ; pour un flux continu, « vers » reçoit les morceaux"""
+    S = SERVEURS.get(int(port or 0)) or next(iter(SERVEURS.values())); corps = bytes(corps.to_py()) if hasattr(corps, 'to_py') else (corps or b''); E = json.loads(entetes); E = {k: v for k, v in E.items() if k.lower() not in ('content-length', 'accept-encoding')}
+    brut = ('%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n%s\r\n' % (methode, chemin, len(corps), ''.join('%s: %s\r\n' % x for x in E.items()))).encode('utf-8') + corps
+    h = S.RequestHandlerClass.__new__(S.RequestHandlerClass); h.rfile, h.wfile, h.client_address, h.server, h.connection, h.request, h.close_connection = io.BytesIO(brut), Sortie(), ('127.0.0.1', 1), S, None, None, True; h._flux = None; h.log_message = lambda *a: None
+    try: h.handle_one_request()
+    except Exception: _log(traceback.format_exc())
+    if h._flux is not None:
+        g = h._flux; mort = [False]
+        def pousse(x):
+            if mort[0]: raise BrokenPipeError
+            if etat['tete']: vers(x.decode('utf-8', 'replace')); return
+            etat['buf'] += x
+            if b'\r\n\r\n' in etat['buf']: etat['tete'] = True; r = etat['buf'].split(b'\r\n\r\n', 1)[1]; r and vers(r.decode('utf-8', 'replace'))
+        etat = dict(tete=False, buf=bytes(h.wfile.b)); h.wfile.vers = pousse; pousse(b''); cle = id(g); FLUX[cle] = mort; tache(deroule(g)); return to_js([200, [], None, cle])
+    tete, _, d = bytes(h.wfile.b).partition(b'\r\n\r\n'); L = tete.decode('latin-1').split('\r\n'); code = int((L[0].split(' ') + ['500', '500'])[1]) if L[0] else 500; H = [x.split(': ', 1) for x in L[1:] if ': ' in x]
+    if any(k.lower() == 'content-encoding' and v == 'gzip' for k, v in H): d = gzip.decompress(d); H = [x for x in H if x[0].lower() not in ('content-encoding', 'content-length')]
+    return to_js([code, H, d, 0])
+def coupe(cle):
+    if cle in FLUX: FLUX.pop(cle)[0] = True
+def interne(chemin, obj=None, port=0):
+    """le jeu s'adresse à lui-même (réglages du prof appliqués au démarrage)"""
+    r = requete('POST' if obj is not None else 'GET', chemin, '{"Content-Type":"application/json"}', json.dumps(obj).encode() if obj is not None else b'', port, None).to_py(); d = bytes(r[2]) if r[2] is not None else b''
+    try: return json.loads(d)
+    except ValueError: return d

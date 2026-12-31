@@ -1,0 +1,1403 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+STUMM — Atelier de conception 3D (Collège Saint-Gildas)
+=========================================================
+UN SEUL FICHIER à lancer sur le poste du professeur.
+
+  • Au lancement : le serveur démarre, une petite fenêtre affiche l'adresse à donner aux élèves,
+    et la page « prof » s'ouvre dans le navigateur.
+  • Les élèves tapent l'adresse (ex. http://192.168.1.23:8000) dans leur navigateur : rien à installer.
+  • Chaque élève s'identifie (Nom, Prénom) ; ses fichiers STL arrivent dans le dossier de la séance.
+
+Dépendance facultative : PySide6 (pip install PySide6) pour la fenêtre. Sans PySide6, le programme
+fonctionne quand même en mode console + page prof.
+
+Options : --port 8000   --console   --no-browser   --dossier "C:\\chemin"
+"""
+import base64
+import datetime
+import gzip
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import urllib.parse
+import webbrowser
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "2.0"
+APP_NAME = "STUMM"
+
+# ----------------------------------------------------------------------------------------------
+#  Réglages
+# ----------------------------------------------------------------------------------------------
+CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".stumm_config.json")
+
+
+def default_root():
+    docs = os.path.join(os.path.expanduser("~"), "Documents")
+    base = docs if os.path.isdir(docs) else os.path.expanduser("~")
+    return os.path.join(base, "STUMM_STL")
+
+
+def load_config():
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_config(cfg):
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+class State:
+    def __init__(self):
+        cfg = load_config()
+        self.lock = threading.RLock()
+        self.root = cfg.get("root") or default_root()
+        self.theme = cfg.get("theme", "dark")
+        self.seance_label = ""
+        if cfg.get("label_day") == datetime.date.today().isoformat():
+            self.seance_label = safe_part(cfg.get("label", ""), 24)
+        self.accept = True
+        self.msg = {"id": 0, "t": ""}  # message du prof à toute la classe
+        self.stl_cache = {}
+        self.students = {}  # id -> dict
+        self.events = []  # (heure, texte)
+        self.port = 8000
+        self.new_events = []
+
+    # dossier de la séance : AAAA-MM-JJ[_étiquette]
+    def seance(self):
+        d = datetime.date.today().isoformat()
+        return d + ("_" + self.seance_label if self.seance_label else "")
+
+    def seance_dir(self):
+        p = os.path.join(self.root, self.seance())
+        os.makedirs(p, exist_ok=True)
+        return p
+
+    def proj_dir(self, sid):
+        p = os.path.join(self.root, "_projets", sid)
+        os.makedirs(p, exist_ok=True)
+        return p
+
+    def log(self, text):
+        with self.lock:
+            stamp = time.strftime("%H:%M:%S")
+            self.events.append((stamp, text))
+            self.events = self.events[-200:]
+            self.new_events.append((stamp, text))
+
+    def persist(self):
+        cfg = load_config()
+        cfg.update({"root": self.root, "theme": self.theme, "label": self.seance_label, "label_day": datetime.date.today().isoformat()})
+        save_config(cfg)
+
+# ----------------------------------------------------------------------------------------------
+#  Outils
+# ----------------------------------------------------------------------------------------------
+
+
+def write_atomic(path, data):
+    """Écrit d'abord à côté puis remplace : une coupure ne laisse jamais un fichier à moitié écrit."""
+    tmp = "%s.%d.tmp" % (path, threading.get_ident())
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        for i in range(6):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:  # Windows : fichier ouvert un instant par l'antivirus ou un lecteur
+                if i == 5:
+                    raise
+                time.sleep(0.08)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def strip_accents(s):
+    return "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn")
+
+
+def safe_part(s, maxlen=30):
+    s = unicodedata.normalize("NFC", str(s)).strip()
+    s = re.sub(r"[^\w\- ]", "", s, flags=re.UNICODE).strip().replace(" ", "-")
+    return s[:maxlen]
+
+
+def safe_name(s, default="objet"):
+    s = unicodedata.normalize("NFC", str(s)).strip()
+    s = re.sub(r"[^\w\- .]", "", s, flags=re.UNICODE).strip(" .").replace("  ", " ")
+    return (s[:40] or default)
+
+
+def student_id(nom, prenom):
+    n = safe_part(nom).upper()
+    p = safe_part(prenom)
+    p = p[:1].upper() + p[1:].lower() if p else p
+    if len(n) < 2 or len(p) < 2:
+        return None
+    return n + "_" + p
+
+
+ST = State()
+
+
+def find_local_ips():
+    ips = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in ips and not ip.startswith("127."):
+                ips.append(ip)
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip not in ips and not ip.startswith("127."):
+            ips.insert(0, ip)
+    except Exception:
+        pass
+    return ips or ["127.0.0.1"]
+
+
+_IPS = [0.0, []]
+
+
+def local_ips():
+    """Adresses du poste, recalculées au plus toutes les 10 s (appelé à chaque requête prof)."""
+    if time.time() - _IPS[0] > 10 or not _IPS[1]:
+        _IPS[1] = find_local_ips()
+        _IPS[0] = time.time()
+    return list(_IPS[1])
+
+
+# ---- versions précédentes des projets : _projets/<élève>/_versions/<objet>/AAAAMMJJ-HHMMSS.json
+VERS_EVERY = 300
+VERS_KEEP = 12
+
+
+def keep_version(sid, name):
+    src = os.path.join(ST.proj_dir(sid), name + ".json")
+    if not os.path.isfile(src):
+        return
+    vd = os.path.join(ST.proj_dir(sid), "_versions", name)
+    os.makedirs(vd, exist_ok=True)
+    old = sorted(f for f in os.listdir(vd) if f.endswith(".json"))
+    if old and time.time() - os.path.getmtime(os.path.join(vd, old[-1])) < VERS_EVERY:
+        return
+    with open(src, "rb") as f:
+        data = f.read()
+    try:
+        if not json.loads(data.decode("utf-8")).get("nodes"):
+            return
+    except Exception:
+        return
+    if old:
+        with open(os.path.join(vd, old[-1]), "rb") as f:
+            if f.read() == data:
+                return
+    write_atomic(os.path.join(vd, time.strftime("%Y%m%d-%H%M%S") + ".json"), data)
+    for f in old[: max(0, len(old) + 1 - VERS_KEEP)]:
+        os.remove(os.path.join(vd, f))
+
+
+# ---- suivi des impressions : <séance>/_suivi.json  {fichier: {"st": état, "note": texte}}
+ETATS = ("", "ok", "corr", "enc", "imp")
+
+
+def suivi_load(d):
+    try:
+        with open(os.path.join(d, "_suivi.json"), "r", encoding="utf-8") as f:
+            r = json.load(f)
+            return r if isinstance(r, dict) else {}
+    except Exception:
+        return {}
+
+
+def suivi_set(d, name, st=None, note=None, drop=False):
+    with ST.lock:
+        r = suivi_load(d)
+        if drop:
+            r.pop(name, None)
+        else:
+            e = r.setdefault(name, {"st": "", "note": ""})
+            if st is not None:
+                e["st"] = st if st in ETATS else ""
+            if note is not None:
+                e["note"] = str(note)[:200]
+        write_atomic(os.path.join(d, "_suivi.json"), json.dumps(r, ensure_ascii=False, indent=1).encode("utf-8"))
+
+
+def stl_info(fp, mtime):
+    """Dimensions (mm) et volume (cm3) d'un STL binaire, gardés en mémoire."""
+    c = ST.stl_cache.get(fp)
+    if c and c[0] == mtime:
+        return c[1]
+    info = None
+    try:
+        with open(fp, "rb") as f:
+            data = f.read()
+        n = int.from_bytes(data[80:84], "little")
+        if n and 84 + 50 * n == len(data) and n <= 400000:
+            lo = [1e30] * 3
+            hi = [-1e30] * 3
+            vol = 0.0
+            for (_a, _b, _c, ax, ay, az, bx, by, bz, cx, cy, cz, _z) in struct.iter_unpack("<12fH", memoryview(data)[84:]):
+                vol += ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)
+                for i, (p, q, t) in enumerate(((ax, bx, cx), (ay, by, cy), (az, bz, cz))):
+                    m = min(p, q, t)
+                    M = max(p, q, t)
+                    if m < lo[i]:
+                        lo[i] = m
+                    if M > hi[i]:
+                        hi[i] = M
+            info = {"size": [round(hi[i] - lo[i], 1) for i in range(3)], "vol": round(abs(vol) / 6000, 2)}
+    except Exception:
+        info = None
+    ST.stl_cache[fp] = (mtime, info)
+    return info
+
+
+def list_seances():
+    out = []
+    try:
+        for d in os.listdir(ST.root):
+            if re.match(r"\d{4}-\d{2}-\d{2}", d) and os.path.isdir(os.path.join(ST.root, d)):
+                out.append(d)
+    except OSError:
+        pass
+    return sorted(out, reverse=True)[:120]
+
+
+def open_folder(path):
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(path)  # noqa
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception:
+        pass
+
+
+def fmt_when(ts):
+    d = datetime.datetime.fromtimestamp(ts)
+    if d.date() == datetime.date.today():
+        return "aujourd'hui " + d.strftime("%H:%M")
+    return d.strftime("%d/%m/%Y %H:%M")
+
+
+# ----------------------------------------------------------------------------------------------
+#  Ressources intégrées (page élève, lecteur d'animation, page prof)
+# ----------------------------------------------------------------------------------------------
+ASSET_GZ = {}   # rempli en bas du fichier
+_raw_cache = {}
+
+
+def asset(name):
+    if name not in _raw_cache:
+        _raw_cache[name] = gzip.decompress(base64.b64decode("".join(ASSET_GZ[name])))
+    return _raw_cache[name]
+
+
+def asset_gz(name):
+    return base64.b64decode("".join(ASSET_GZ[name]))
+
+
+INDEX_HTML = ("<!DOCTYPE html><html lang=\"fr\"><head><meta charset=\"utf-8\">"
+              "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>STUMM — Atelier 3D</title>"
+              "<link rel=\"icon\" href=\"/favicon.svg\">"
+              "<style>html,body{margin:0;height:100%;background:#080c16;color:#8c9bbd;font:16px sans-serif}"
+              "#boot{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}</style></head>"
+              "<body><div id=\"boot\">Chargement de STUMM…</div><script src=\"/app.js?v=" + VERSION + "\"></script></body></html>").encode("utf-8")
+
+
+# ----------------------------------------------------------------------------------------------
+#  Bibliothèque « stumm » : les scripts Python écrits par Copilot l'utilisent ; STUMM les exécute
+#  (dans un sous-processus surveillé) et affiche le résultat. Aucune autre bibliothèque n'est autorisée.
+# ----------------------------------------------------------------------------------------------
+import ast
+import math as _math
+
+
+class ScriptError(Exception):
+    pass
+
+
+_COLORS = {
+    "rouge": "#ff4d6d", "red": "#ff4d6d", "orange": "#ff9f1c", "jaune": "#ffd93d", "yellow": "#ffd93d",
+    "vert": "#6ee06e", "green": "#6ee06e", "turquoise": "#2ec4b6", "cyan": "#2ec4b6", "bleu": "#3fa7ff", "blue": "#3fa7ff",
+    "violet": "#7b6dff", "purple": "#7b6dff", "rose": "#d65bff", "pink": "#d65bff", "magenta": "#d65bff",
+    "blanc": "#f2f2f2", "white": "#f2f2f2", "gris": "#9aa5b1", "gray": "#9aa5b1", "grey": "#9aa5b1",
+    "noir": "#4b5563", "black": "#4b5563", "marron": "#8b5a2b", "brown": "#8b5a2b", "beige": "#d9b98a",
+}
+_COUNT = [0]
+
+
+def _num(v, nom):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ScriptError("%s doit être un nombre (reçu : %r)" % (nom, v))
+    if v != v or abs(v) > 100000:
+        raise ScriptError("%s a une valeur impossible : %r" % (nom, v))
+    return float(v)
+
+
+def _pos(v, nom):
+    v = _num(v, nom)
+    if v <= 0:
+        raise ScriptError("%s doit être strictement positif (reçu : %s)" % (nom, v))
+    return v
+
+
+def _mat_mul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def _rx(t):
+    c, s = _math.cos(t), _math.sin(t)
+    return [[1, 0, 0], [0, c, -s], [0, s, c]]
+
+
+def _ry(t):
+    c, s = _math.cos(t), _math.sin(t)
+    return [[c, 0, s], [0, 1, 0], [-s, 0, c]]
+
+
+def _rz(t):
+    c, s = _math.cos(t), _math.sin(t)
+    return [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+
+
+def _euler_xyz(m):
+    """matrice -> angles (degrés) pour la convention de STUMM : R = Rx · Ry · Rz"""
+    y = math_asin(max(-1.0, min(1.0, m[0][2])))
+    if abs(m[0][2]) < 0.9999999:
+        x = _math.atan2(-m[1][2], m[2][2])
+        z = _math.atan2(-m[0][1], m[0][0])
+    else:
+        x = _math.atan2(m[2][1], m[1][1])
+        z = 0.0
+    r = [_math.degrees(x), _math.degrees(y), _math.degrees(z)]
+    return [0.0 if abs(v) < 1e-9 else round(v, 4) for v in r]
+
+
+def math_asin(v):
+    return _math.asin(v)
+
+
+class Shape(object):
+    """Une forme 3D (primitive ou résultat d'une opération). Toutes les méthodes renvoient une NOUVELLE forme."""
+
+    def __init__(self, kind, size=None, p=None, op=None, kids=None, name=None):
+        _COUNT[0] += 1
+        if _COUNT[0] > 3000:
+            raise ScriptError("Trop de formes créées (plus de 3000) : vérifie tes boucles.")
+        self.kind = kind
+        self.size = size
+        self.p = p or {}
+        self.op = op
+        self.kids = kids or []
+        self.pos = [0.0, 0.0, 0.0]
+        self.R = [[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]]
+        self.col = None
+        self.nom = name
+
+    def _copy(self):
+        o = Shape(self.kind, list(self.size) if self.size else None, dict(self.p), self.op, list(self.kids), self.nom)
+        o.pos = list(self.pos)
+        o.R = [list(r) for r in self.R]
+        o.col = self.col
+        return o
+
+    def move(self, x=0, y=0, z=0):
+        """Déplace la forme de (x, y, z) millimètres."""
+        o = self._copy()
+        o.pos = [o.pos[0] + _num(x, "x"), o.pos[1] + _num(y, "y"), o.pos[2] + _num(z, "z")]
+        return o
+
+    def rotate(self, x=0, y=0, z=0):
+        """Tourne la forme (degrés) autour de l'ORIGINE : d'abord autour de X, puis de Y, puis de Z."""
+        t = _mat_mul(_rz(_math.radians(_num(z, "z"))), _mat_mul(_ry(_math.radians(_num(y, "y"))), _rx(_math.radians(_num(x, "x")))))
+        o = self._copy()
+        o.R = _mat_mul(t, o.R)
+        o.pos = [sum(t[i][k] * o.pos[k] for k in range(3)) for i in range(3)]
+        return o
+
+    def color(self, c):
+        """Couleur : un nom (« rouge », « bleu »…) ou un code « #ff8800 »."""
+        o = self._copy()
+        c = str(c).strip()
+        if c.lower() in _COLORS:
+            o.col = _COLORS[c.lower()]
+        elif len(c) == 7 and c[0] == "#":
+            o.col = c.lower()
+        else:
+            raise ScriptError("Couleur inconnue : %r (essaie « rouge », « bleu », « #ff8800 »…)" % c)
+        return o
+
+    def name(self, n):
+        o = self._copy()
+        o.nom = str(n)[:30]
+        return o
+
+    def copy(self):
+        return self._copy()
+
+    def __add__(self, other):
+        return union(self, other)
+
+    def __sub__(self, other):
+        return difference(self, other)
+
+    def __and__(self, other):
+        return intersection(self, other)
+
+    def spec(self):
+        d = {"k": self.kind, "pos": [round(v, 4) for v in self.pos], "rot": _euler_xyz(self.R), "color": self.col, "name": self.nom}
+        if self.kind == "csg":
+            d["op"] = self.op
+            d["kids"] = [k.spec() for k in self.kids]
+        else:
+            d["size"] = [round(v, 4) for v in self.size]
+            d["p"] = self.p
+        return d
+
+
+def _check(*shapes):
+    for s in shapes:
+        if not isinstance(s, Shape):
+            raise ScriptError("On ne peut combiner que des formes (reçu : %r). Une liste ? utilise union(*liste)." % (s,))
+
+
+def _flat(args):
+    out = []
+    for a in args:
+        if isinstance(a, (list, tuple)):
+            out.extend(_flat(a))
+        else:
+            out.append(a)
+    return out
+
+
+def union(*shapes):
+    """Addition : colle les formes ensemble."""
+    sh = _flat(shapes)
+    _check(*sh)
+    if len(sh) < 2:
+        raise ScriptError("union() demande au moins 2 formes")
+    return Shape("csg", op="union", kids=sh, name="Addition")
+
+
+def difference(base, *tools):
+    """Soustraction : retire les outils (les formes suivantes) de la première forme."""
+    t = _flat(tools)
+    _check(base, *t)
+    if not t:
+        raise ScriptError("difference() demande une forme de base et au moins un outil")
+    return Shape("csg", op="diff", kids=[base] + t, name="Soustraction")
+
+
+def intersection(*shapes):
+    """Intersection : garde seulement la partie commune."""
+    sh = _flat(shapes)
+    _check(*sh)
+    if len(sh) < 2:
+        raise ScriptError("intersection() demande au moins 2 formes")
+    return Shape("csg", op="inter", kids=sh, name="Intersection")
+
+
+def box(x, y=None, z=None):
+    """Pavé de dimensions x (largeur), y (profondeur), z (hauteur). box(20) = cube de 20."""
+    y = x if y is None else y
+    z = x if z is None else z
+    return Shape("box", [_pos(x, "x"), _pos(y, "y"), _pos(z, "z")], name="Pavé")
+
+
+def cube(c):
+    return box(c, c, c).name("Cube")
+
+
+def cylinder(d, h, d_haut=None):
+    """Cylindre d'axe Z : diamètre d, hauteur h (d_haut = diamètre du haut pour un tronc de cône)."""
+    s = Shape("cyl", [_pos(d, "d"), _pos(d, "d"), _pos(h, "h")], name="Cylindre")
+    if d_haut is not None:
+        return cone(d, h, d_haut)
+    return s
+
+
+def sphere(d):
+    """Sphère de diamètre d."""
+    return Shape("sphere", [_pos(d, "d")] * 3, name="Sphère")
+
+
+def cone(d, h, d_haut=0):
+    """Cône d'axe Z (pointe vers le haut) : diamètre de base d, hauteur h ; d_haut > 0 = tronc de cône."""
+    d = _pos(d, "d")
+    top = max(0.0, min(0.95, _num(d_haut, "d_haut") / d))
+    return Shape("cone", [d, d, _pos(h, "h")], {"top": round(top, 4)}, name="Cône")
+
+
+def pyramid(x, y, h):
+    """Pyramide à base rectangulaire x par y et de hauteur h."""
+    return Shape("pyramid", [_pos(x, "x"), _pos(y, "y"), _pos(h, "h")], name="Pyramide")
+
+
+def prism(sides, d, h):
+    """Prisme régulier : nombre de côtés (3 à 12), diamètre d du cercle qui le contient, hauteur h."""
+    n = int(_num(sides, "sides"))
+    if n < 3 or n > 12:
+        raise ScriptError("prism : le nombre de côtés doit être entre 3 et 12")
+    return Shape("prism", [_pos(d, "d"), _pos(d, "d"), _pos(h, "h")], {"n": n}, name="Prisme")
+
+
+def torus(d, tube):
+    """Anneau (tore) : diamètre extérieur d, diamètre du tube tube."""
+    d = _pos(d, "d")
+    tube = _pos(tube, "tube")
+    return Shape("torus", [d, d, tube], {"tube": round(max(0.06, min(0.5, tube / d)), 4)}, name="Tore")
+
+
+def dome(d):
+    """Dôme : demi-sphère de diamètre d (face plate en bas)."""
+    d = _pos(d, "d")
+    return Shape("dome", [d, d, d / 2.0], name="Dôme")
+
+
+def wedge(x, y, z):
+    """Rampe (prisme triangulaire) : x de long, y de large, z de haut."""
+    return Shape("wedge", [_pos(x, "x"), _pos(y, "y"), _pos(z, "z")], name="Rampe")
+
+
+def tube(d, h, d_trou):
+    """Tube (cylindre creux) : diamètre extérieur d, hauteur h, diamètre du trou d_trou."""
+    d = _pos(d, "d")
+    return Shape("tube", [d, d, _pos(h, "h")], {"hole": round(max(0.1, min(0.9, _pos(d_trou, "d_trou") / d)), 4)}, name="Tube")
+
+
+def star(branches, d, h):
+    """Étoile à n branches, diamètre d, épaisseur h."""
+    return Shape("star", [_pos(d, "d"), _pos(d, "d"), _pos(h, "h")], {"n": int(max(3, min(12, _num(branches, "branches")))), "inner": 0.45}, name="Étoile")
+
+
+def heart(w, h):
+    """Cœur de largeur w et d'épaisseur h."""
+    return Shape("heart", [_pos(w, "w"), _pos(w, "w") * 0.9, _pos(h, "h")], name="Cœur")
+
+
+def text(txt, taille=8, epaisseur=1.5, police="Arial", gras=True):
+    """Texte 3D : hauteur des majuscules en mm, épaisseur en mm. Posé à plat (lisible vu de dessus)."""
+    return Shape("text", [1, 1, 1], {"text": str(txt)[:60], "font": str(police), "bold": bool(gras), "italic": False,
+                                      "h": _pos(taille, "taille"), "d": _pos(epaisseur, "epaisseur")}, name="Texte")
+
+
+def repeter(forme, n, dx=0, dy=0, dz=0):
+    """Renvoie une liste de n copies de la forme, décalées de (dx, dy, dz) à chaque fois."""
+    _check(forme)
+    return [forme.move(dx * i, dy * i, dz * i) for i in range(int(_num(n, "n")))]
+
+
+def couronne(forme, n):
+    """Renvoie n copies de la forme tournées autour de l'axe Z (la forme doit déjà être éloignée de l'axe)."""
+    _check(forme)
+    n = int(_num(n, "n"))
+    return [forme.rotate(0, 0, 360.0 * i / n) for i in range(n)]
+
+
+_OUT = []
+_NAME = ["Résultat Copilot"]
+
+
+def export(*shapes, nom=None):
+    """Envoie le résultat à STUMM (à appeler une seule fois, à la fin)."""
+    sh = _flat(shapes)
+    if not sh:
+        raise ScriptError("export() demande au moins une forme")
+    _check(*sh)
+    _OUT.extend(sh)
+    if nom:
+        _NAME[0] = str(nom)[:40]
+
+
+_API_NAMES = ["Shape", "union", "difference", "intersection", "box", "cube", "cylinder", "sphere", "cone", "pyramid", "prism", "torus",
+              "dome", "wedge", "tube", "star", "heart", "text", "repeter", "couronne", "export"]
+
+_FORBIDDEN_NAMES = {"open", "exec", "eval", "compile", "input", "getattr", "setattr", "delattr", "globals", "locals", "vars", "dir",
+                    "breakpoint", "help", "exit", "quit", "type", "super", "memoryview", "bytearray", "object", "classmethod", "staticmethod"}
+_FORBIDDEN_ATTRS = {"format", "format_map", "mro"}
+_OK_NODES = (ast.Module, ast.Expr, ast.Assign, ast.AugAssign, ast.AnnAssign, ast.For, ast.While, ast.If, ast.FunctionDef, ast.Return,
+             ast.Pass, ast.Break, ast.Continue, ast.Import, ast.ImportFrom, ast.alias, ast.Call, ast.keyword, ast.BinOp, ast.UnaryOp,
+             ast.BoolOp, ast.Compare, ast.Name, ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set, ast.ListComp, ast.GeneratorExp,
+             ast.DictComp, ast.SetComp, ast.comprehension, ast.Subscript, ast.Slice, ast.Attribute, ast.JoinedStr, ast.FormattedValue,
+             ast.IfExp, ast.Lambda, ast.arguments, ast.arg, ast.Load, ast.Store, ast.Del, ast.Starred, ast.Delete,
+             ast.operator, ast.unaryop, ast.boolop, ast.cmpop)
+
+
+def _validate(tree):
+    for node in ast.walk(tree):
+        line = getattr(node, "lineno", 0)
+        if not isinstance(node, _OK_NODES):
+            raise ScriptError("Ligne %d : cette instruction n'est pas autorisée dans STUMM (%s)." % (line, type(node).__name__))
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name not in ("math", "stumm"):
+                    raise ScriptError("Ligne %d : seule la bibliothèque « stumm » (et « math ») est autorisée, pas « %s »." % (line, a.name))
+        if isinstance(node, ast.ImportFrom):
+            if node.module not in ("math", "stumm") or node.level:
+                raise ScriptError("Ligne %d : seule la bibliothèque « stumm » (et « math ») est autorisée, pas « %s »." % (line, node.module))
+        if isinstance(node, ast.Name) and (node.id.startswith("__") or node.id in _FORBIDDEN_NAMES):
+            raise ScriptError("Ligne %d : le nom « %s » est interdit." % (line, node.id))
+        if isinstance(node, ast.Attribute) and (node.attr.startswith("_") or node.attr in _FORBIDDEN_ATTRS):
+            raise ScriptError("Ligne %d : l'attribut « %s » est interdit." % (line, node.attr))
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool) and abs(node.value) > 1e6:
+            raise ScriptError("Ligne %d : nombre trop grand (%s)." % (line, node.value))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow) and isinstance(node.right, ast.Constant) and isinstance(node.right.value, (int, float)) and node.right.value > 64:
+            raise ScriptError("Ligne %d : puissance trop grande." % line)
+
+
+def run_script(src):
+    """Exécute le script (dans CE processus : à appeler uniquement dans le sous-processus). Renvoie un dict JSON."""
+    import types
+    if len(src) > 200000:
+        return {"ok": False, "error": "Le script est trop long (plus de 200 000 caractères)."}
+    try:
+        tree = ast.parse(src, "<stumm>")
+        _validate(tree)
+    except SyntaxError as e:
+        return {"ok": False, "error": "Erreur d'écriture Python ligne %s : %s" % (e.lineno, e.msg), "line": e.lineno}
+    except ScriptError as e:
+        return {"ok": False, "error": str(e)}
+    api = types.ModuleType("stumm")
+    g_api = globals()
+    for n in _API_NAMES:
+        setattr(api, n, g_api[n])
+    api.__all__ = list(_API_NAMES)
+    import math as real_math
+
+    def _imp(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "stumm":
+            return api
+        if name == "math":
+            return real_math
+        raise ImportError("module interdit : " + name)
+    safe = {k: __builtins__[k] if isinstance(__builtins__, dict) else getattr(__builtins__, k)
+            for k in ("range", "len", "min", "max", "abs", "sum", "round", "int", "float", "str", "bool", "list", "tuple", "dict", "set",
+                      "enumerate", "zip", "sorted", "reversed", "map", "filter", "any", "all", "pow", "divmod", "isinstance", "slice",
+                      "True", "False", "None", "ValueError", "TypeError", "Exception")}
+    safe["print"] = lambda *a, **k: None
+    safe["__import__"] = _imp
+    env = {"__builtins__": safe, "__name__": "script"}
+    for n in _API_NAMES:
+        env[n] = g_api[n]
+    try:
+        exec(compile(tree, "<stumm>", "exec"), env)
+    except ScriptError as e:
+        return {"ok": False, "error": _where(e) + str(e), "line": _lineno(e)}
+    except NameError as e:
+        return {"ok": False, "error": _where(e) + "Un nom n'existe pas : %s. (Une forme absente de la bibliothèque STUMM ?)" % e, "line": _lineno(e)}
+    except TypeError as e:
+        return {"ok": False, "error": _where(e) + "Mauvais arguments pour une fonction : %s" % e, "line": _lineno(e)}
+    except Exception as e:  # noqa
+        return {"ok": False, "error": _where(e) + "%s : %s" % (type(e).__name__, e), "line": _lineno(e)}
+    if not _OUT:
+        return {"ok": False, "error": "Le script n'a rien envoyé à STUMM : il manque l'appel export(...) à la fin."}
+    return {"ok": True, "name": _NAME[0], "out": [s.spec() for s in _OUT]}
+
+
+def _lineno(e):
+    tb = e.__traceback__
+    ln = None
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename == "<stumm>":
+            ln = tb.tb_lineno
+        tb = tb.tb_next
+    return ln
+
+
+def _where(e):
+    ln = _lineno(e)
+    return ("Ligne %d : " % ln) if ln else ""
+
+
+def run_child(inp, outp):
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_AS, (2 * 1024 ** 3, 2 * 1024 ** 3))
+    except Exception:
+        pass
+    with open(inp, "r", encoding="utf-8") as f:
+        src = f.read()
+    res = run_script(src)
+    with open(outp, "w", encoding="utf-8") as f:
+        json.dump(res, f, ensure_ascii=False)
+
+
+def run_python_safely(src, timeout=15):
+    """ici, tout se passe dans le navigateur : on surveille le temps au lieu de lancer un autre programme"""
+    del _OUT[:]; _NAME[0] = "Résultat Copilot"; fin = time.time() + timeout; n = [0]
+    class Trop(BaseException): pass
+    def oeil(f, e, a):
+        if f.f_code.co_filename != "<stumm>": return None
+        n[0] += 1
+        if n[0] % 500 == 0 and time.time() > fin: raise Trop()
+        return oeil
+    sys.settrace(oeil)
+    try: return run_script(src)
+    except Trop: return {"ok": False, "error": "Le script met trop de temps (plus de %d s) : une boucle infinie ? un trop grand nombre de formes ?" % timeout}
+    finally: sys.settrace(None)
+
+
+# ----------------------------------------------------------------------------------------------
+#  Serveur HTTP
+# ----------------------------------------------------------------------------------------------
+MAX_BODY = 80 * 1024 * 1024
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "STUMM/" + VERSION
+
+    def log_message(self, fmt, *args):
+        pass
+
+    # ---- utilitaires de réponse
+    def _send(self, code, body=b"", ctype="text/plain; charset=utf-8", extra=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        head = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        head.update(extra or {})
+        for k, v in head.items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8")
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > MAX_BODY:
+            raise ValueError("fichier trop gros")
+        data = b""
+        while len(data) < n:
+            chunk = self.rfile.read(min(65536, n - len(data)))
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    def _is_prof(self):
+        ip = self.client_address[0]
+        if ip.startswith("::ffff:"):
+            ip = ip[7:]
+        return ip in ("127.0.0.1", "::1") or ip in local_ips()
+
+    def _q(self):
+        u = urllib.parse.urlparse(self.path)
+        return u.path, {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+
+    def _sid(self, q):
+        sid = q.get("id", "")
+        if not re.fullmatch(r"[\w\-]{2,30}_[\w\-]{2,30}", sid or "", flags=re.UNICODE):
+            raise ValueError("identifiant invalide")
+        return sid
+
+    # ---- GET
+    def do_GET(self):
+        try:
+            path, q = self._q()
+            if path in ("/", "/index.html"):
+                return self._send(200, INDEX_HTML, "text/html; charset=utf-8")
+            if path in ("/app.js", "/viewer.js"):
+                name = path[1:]
+                if "gzip" in (self.headers.get("Accept-Encoding") or ""):
+                    return self._send(200, asset_gz(name), "application/javascript; charset=utf-8",
+                                      {"Content-Encoding": "gzip", "Cache-Control": "public, max-age=3600"})
+                return self._send(200, asset(name), "application/javascript; charset=utf-8")
+            if path == "/favicon.svg":
+                return self._send(200, asset("logo.svg"), "image/svg+xml", {"Cache-Control": "public, max-age=86400"})
+            if path == "/api/ping":
+                return self._ping(q)
+            if path == "/api/info":
+                sid = self._sid(q)
+                rep = [{"f": fn[len(sid) + 1:-4], "st": e.get("st", ""), "note": e.get("note", "")}
+                       for fn, e in suivi_load(ST.seance_dir()).items() if fn.startswith(sid + "_") and (e.get("st") or e.get("note"))]
+                return self._json({"msg": ST.msg, "retours": rep})
+            if path == "/api/versions":
+                sid = self._sid(q)
+                vd = os.path.join(ST.proj_dir(sid), "_versions", safe_name(q.get("name")))
+                out = []
+                if os.path.isdir(vd):
+                    for fn in sorted(os.listdir(vd), reverse=True):
+                        if fn.endswith(".json"):
+                            fp = os.path.join(vd, fn)
+                            try:
+                                with open(fp, "r", encoding="utf-8") as fh:
+                                    nb = len(json.load(fh).get("nodes") or [])
+                            except Exception:
+                                continue
+                            out.append({"f": fn, "when": fmt_when(os.path.getmtime(fp)), "n": nb})
+                return self._json({"versions": out})
+            if path == "/api/projects":
+                sid = self._sid(q)
+                pd = ST.proj_dir(sid)
+                sent = set()
+                try:
+                    for day in os.listdir(ST.root):
+                        dp = os.path.join(ST.root, day)
+                        if not day.startswith("_") and os.path.isdir(dp):
+                            for fn in os.listdir(dp):
+                                if fn.startswith(sid + "_") and fn.lower().endswith(".stl"):  # noqa
+                                    sent.add(fn[len(sid) + 1:-4])
+                except Exception:
+                    pass
+                out = []
+                for fn in os.listdir(pd):
+                    if fn.endswith(".json"):
+                        out.append((os.path.getmtime(os.path.join(pd, fn)), fn[:-5]))
+                out.sort(reverse=True)
+                return self._json({"projects": [{"name": n, "when": fmt_when(t), "sent": n in sent} for t, n in out]})
+            if path == "/api/thumb":
+                sid = self._sid(q)
+                f = os.path.join(ST.proj_dir(sid), safe_name(q.get("name")) + ".jpg")
+                if not os.path.isfile(f):
+                    return self._send(404, "pas de vignette")
+                with open(f, "rb") as fh:
+                    return self._send(200, fh.read(), "image/jpeg")
+            if path == "/api/project":
+                sid = self._sid(q)
+                f = os.path.join(ST.proj_dir(sid), safe_name(q.get("name")) + ".json")
+                if q.get("v"):
+                    if not re.fullmatch(r"\d{8}-\d{6}\.json", q["v"]):
+                        return self._send(400, "version invalide")
+                    f = os.path.join(ST.proj_dir(sid), "_versions", safe_name(q.get("name")), q["v"])
+                if not os.path.isfile(f):
+                    return self._send(404, "projet introuvable")
+                with open(f, "rb") as fh:
+                    return self._send(200, fh.read(), "application/json; charset=utf-8")
+            if path == "/prof" or path.startswith("/api/prof"):
+                if not self._is_prof():
+                    return self._send(403, "Page réservée au poste du professeur.", "text/plain; charset=utf-8")
+                return self._prof_get(path, q)
+            self._send(404, "introuvable")
+        except Exception as e:  # noqa
+            self._send(400, str(e))
+
+    do_HEAD = do_GET
+
+    # ---- POST
+    def do_POST(self):
+        try:
+            path, q = self._q()
+            if path == "/api/login":
+                d = json.loads(self._body().decode("utf-8"))
+                sid = student_id(d.get("nom", ""), d.get("prenom", ""))
+                if not sid:
+                    return self._send(400, "Nom ou prénom invalide")
+                nom, prenom = sid.split("_", 1)
+                disp = prenom.replace("-", " ") + " " + nom.replace("-", " ")
+                with ST.lock:
+                    s = ST.students.setdefault(sid, {"display": disp, "files": 0, "proj": "", "n": 0, "ip": ""})
+                    s["last"] = time.time()
+                    s["ip"] = self.client_address[0]
+                ST.log("Connexion : " + disp)
+                projs = []
+                pd = ST.proj_dir(sid)
+                for fn in os.listdir(pd):
+                    if fn.endswith(".json"):
+                        fp = os.path.join(pd, fn)
+                        projs.append((os.path.getmtime(fp), fn[:-5]))
+                projs.sort(reverse=True)
+                return self._json({"id": sid, "display": disp, "nom": nom, "prenom": prenom,
+                                   "projects": [{"name": n, "when": fmt_when(t)} for t, n in projs[:12]]})
+            if path == "/api/project":
+                sid = self._sid(q)
+                data = self._body()
+                json.loads(data.decode("utf-8"))  # validation
+                f = os.path.join(ST.proj_dir(sid), safe_name(q.get("name")) + ".json")
+                try:
+                    keep_version(sid, safe_name(q.get("name")))
+                except Exception:
+                    pass
+                write_atomic(f, data)
+                return self._json({"ok": True})
+            if path == "/api/runpy":
+                sid = self._sid(q)
+                src = self._body().decode("utf-8", "replace")
+                res = run_python_safely(src)
+                try:
+                    sd = os.path.join(ST.seance_dir(), "scripts")
+                    os.makedirs(sd, exist_ok=True)
+                    with open(os.path.join(sd, sid + "_" + safe_name(q.get("name", "script")) + ".py"), "w", encoding="utf-8") as fh:
+                        fh.write(src)
+                except Exception:
+                    pass
+                ST.log(("Script .py ouvert : " if res.get("ok") else "Script .py en erreur : ") + sid)
+                return self._json(res)
+            if path == "/api/thumb":
+                sid = self._sid(q)
+                data = self._body()
+                if len(data) > 400000:
+                    return self._send(400, "vignette trop grosse")
+                if data[:2] != b"\xff\xd8":
+                    return self._send(400, "vignette invalide")
+                write_atomic(os.path.join(ST.proj_dir(sid), safe_name(q.get("name")) + ".jpg"), data)
+                return self._json({"ok": True})
+            if path == "/api/project/delete":
+                sid = self._sid(q)
+                base = os.path.join(ST.proj_dir(sid), safe_name(q.get("name")))
+                for ext in (".json", ".jpg"):
+                    if os.path.isfile(base + ext):
+                        os.remove(base + ext)
+                shutil.rmtree(os.path.join(ST.proj_dir(sid), "_versions", safe_name(q.get("name"))), ignore_errors=True)
+                return self._json({"ok": True})
+            if path == "/api/stl":
+                data = self._body()  # toujours lire l'envoi, sinon le navigateur affiche une erreur réseau
+                if not ST.accept:
+                    return self._send(403, "Le professeur a mis la réception en pause.")
+                sid = self._sid(q)
+                if len(data) < 84:
+                    return self._send(400, "fichier STL vide")
+                cnt = int.from_bytes(data[80:84], "little")
+                if 84 + 50 * cnt != len(data):
+                    return self._send(400, "fichier STL invalide")
+                fn = sid + "_" + safe_name(q.get("name")) + ".stl"
+                sd = ST.seance_dir()
+                fp = os.path.join(sd, fn)
+                again = os.path.isfile(fp)
+                if again:  # l'envoi précédent est gardé à part, il n'est plus écrasé
+                    with open(fp, "rb") as fh:
+                        same = fh.read() == data
+                    if not same:
+                        ad = os.path.join(sd, "_anciens")
+                        os.makedirs(ad, exist_ok=True)
+                        shutil.copy2(fp, os.path.join(ad, fn[:-4] + time.strftime(" (%Hh%M-%S)", time.localtime(os.path.getmtime(fp))) + ".stl"))
+                        if fn in suivi_load(sd):
+                            suivi_set(sd, fn, drop=True)
+                write_atomic(fp, data)
+                with ST.lock:
+                    s = ST.students.setdefault(sid, {"display": sid, "files": 0, "proj": "", "n": 0, "ip": ""})
+                    s["files"] = s.get("files", 0) + 1
+                    s["last"] = time.time()
+                ST.log("STL %s : %s (%d Ko)" % ("renvoyé" if again else "reçu", fn, len(data) // 1024))
+                return self._json({"ok": True, "file": fn, "size": len(data)})
+            if path == "/api/anim":
+                data = self._body()
+                if not ST.accept:
+                    return self._send(403, "Réception en pause.")
+                sid = self._sid(q)
+                d = os.path.join(ST.seance_dir(), "animations")
+                os.makedirs(d, exist_ok=True)
+                fn = sid + "_" + safe_name(q.get("name")) + ".html"
+                write_atomic(os.path.join(d, fn), data)
+                ST.log("Animation reçue : " + fn)
+                return self._json({"ok": True, "file": fn})
+            if path == "/api/plan":
+                data = self._body()
+                if not ST.accept:
+                    return self._send(403, "Le professeur a mis la réception en pause.")
+                sid = self._sid(q)
+                if not data.lstrip()[:4] == b"<svg" or len(data) > 12000000:
+                    return self._send(400, "plan invalide")
+                d = os.path.join(ST.seance_dir(), "plans")
+                os.makedirs(d, exist_ok=True)
+                fn = sid + "_" + safe_name(q.get("name")) + ".svg"
+                write_atomic(os.path.join(d, fn), data)
+                ST.log("Plan reçu : " + fn)
+                return self._json({"ok": True, "file": fn})
+            if path.startswith("/api/prof"):
+                org = self.headers.get("Origin")
+                if not self._is_prof() or (org and urllib.parse.urlparse(org).netloc != self.headers.get("Host")):
+                    self._body()
+                    return self._send(403, "Réservé au poste prof.")
+                return self._prof_post(path, q)
+            self._send(404, "introuvable")
+        except Exception as e:  # noqa
+            self._send(400, str(e))
+
+    def _ping(self, q):
+        sid = self._sid(q)
+        with ST.lock:
+            s = ST.students.setdefault(sid, {"display": sid, "files": 0, "proj": "", "n": 0, "ip": ""})
+            s["last"] = time.time()
+            s["proj"] = q.get("proj", "")[:40]
+            try:
+                s["n"] = int(q.get("n", "0"))
+            except ValueError:
+                pass
+        self._json({"ok": True, "accept": ST.accept, "seance": ST.seance()})
+
+    # ---- espace prof
+    KINDS = (("stl", "", ".stl"), ("anim", "animations", ".html"), ("plan", "plans", ".svg"))
+
+    @staticmethod
+    def _thumb_time(sid, proj):
+        try:
+            return int(os.path.getmtime(os.path.join(ST.root, "_projets", sid, safe_name(proj) + ".jpg")))
+        except OSError:
+            return 0
+
+    def _dir(self, q):
+        """Dossier de séance demandé par la page prof (par défaut : celui du jour)."""
+        d = (q or {}).get("dir") or ""
+        if d and d != ST.seance():
+            if d not in list_seances():
+                raise ValueError("séance introuvable")
+            return os.path.join(ST.root, d)
+        return ST.seance_dir()
+
+    def _list_files(self, d):
+        out = []
+        sv = suivi_load(d)
+        for kind, sub, ext in self.KINDS:
+            sd = os.path.join(d, sub) if sub else d
+            if not os.path.isdir(sd):
+                continue
+            for fn in sorted(os.listdir(sd)):
+                fp = os.path.join(sd, fn)
+                if not fn.lower().endswith(ext) or not os.path.isfile(fp):
+                    continue
+                st = os.stat(fp)
+                f = {"name": fn, "size": st.st_size, "when": fmt_when(st.st_mtime), "t": st.st_mtime, "kind": kind}
+                if kind == "stl":
+                    f["info"] = stl_info(fp, st.st_mtime)
+                    f["st"] = sv.get(fn, {}).get("st", "")
+                    f["note"] = sv.get(fn, {}).get("note", "")
+                out.append(f)
+        return out
+
+    def _file_path(self, name, kind, d):
+        name = os.path.basename((name or "").replace("\\", "/"))
+        sub, ext = {k: (x, e) for k, x, e in self.KINDS}.get(kind) or ("", ".stl")
+        fp = os.path.join(d, sub, name) if sub else os.path.join(d, name)
+        if not name.lower().endswith(ext) or not os.path.isfile(fp):
+            raise ValueError("fichier introuvable")
+        return fp
+
+    def _prof_get(self, path, q):
+        if path == "/prof":
+            return self._send(200, asset("prof.html"), "text/html; charset=utf-8")
+        if path == "/api/prof/state":
+            now = time.time()
+            with ST.lock:
+                studs = [{"id": k, "display": v["display"], "ago": int(now - v.get("last", 0)), "proj": v.get("proj", ""), "n": v.get("n", 0),
+                          "files": v.get("files", 0), "ip": v.get("ip", ""), "vt": self._thumb_time(k, v.get("proj", ""))} for k, v in ST.students.items()]
+                events = ST.events[-40:]
+            studs.sort(key=lambda s: s["ago"])
+            d = self._dir(q)
+            return self._json({"seance": ST.seance(), "vue": os.path.basename(d), "seances": list_seances(), "msg": ST.msg, "label": ST.seance_label, "root": ST.root, "dir": d, "accept": ST.accept, "port": ST.port,
+                               "ips": local_ips(), "students": studs, "files": self._list_files(d), "events": events, "version": VERSION})
+        if path == "/api/prof/file":
+            fp = self._file_path(q.get("name"), q.get("kind"), self._dir(q))
+            with open(fp, "rb") as fh:
+                data = fh.read()
+            ctype = {".html": "text/html; charset=utf-8", ".svg": "image/svg+xml; charset=utf-8"}.get(os.path.splitext(fp)[1].lower(), "application/octet-stream")
+            extra = {"Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(os.path.basename(fp))} if q.get("dl") else {}
+            extra["Content-Security-Policy"] = "sandbox allow-scripts allow-downloads"  # page d'élève : isolée de la page prof
+            return self._send(200, data, ctype, extra)
+        if path == "/api/prof/zip":
+            buf = io.BytesIO()
+            d = self._dir(q)
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for f in self._list_files(d):
+                    if f["kind"] == "stl" and (q.get("st") is None or f["st"] in q["st"].split(",")):
+                        z.write(os.path.join(d, f["name"]), f["name"])
+                    elif f["kind"] == "plan" and q.get("st") is None:
+                        z.write(os.path.join(d, "plans", f["name"]), "plans/" + f["name"])
+            return self._send(200, buf.getvalue(), "application/zip", {"Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote("STUMM_" + os.path.basename(d) + ".zip")})
+        self._send(404, "introuvable")
+
+    def _prof_post(self, path, q):
+        d = {}
+        n = int(self.headers.get("Content-Length") or 0)
+        if n:
+            d = json.loads(self._body().decode("utf-8"))
+        if path == "/api/prof/settings":
+            with ST.lock:
+                if "accept" in d:
+                    ST.accept = bool(d["accept"])
+                    ST.log("Réception des fichiers : " + ("ouverte" if ST.accept else "en pause"))
+                if "label" in d:
+                    ST.seance_label = safe_part(d["label"], 24)
+                    ST.persist()
+                    ST.log("Séance : " + ST.seance())
+            return self._json({"ok": True})
+        if path == "/api/prof/message":
+            with ST.lock:
+                ST.msg = {"id": int(time.time() * 1000), "t": str(d.get("t", ""))[:300]}
+            ST.log("Message à la classe : " + (ST.msg["t"] or "(effacé)"))
+            return self._json({"ok": True})
+        if path == "/api/prof/suivi":
+            sd = self._dir(d)
+            name = os.path.basename(self._file_path(d.get("name"), "stl", sd))
+            suivi_set(sd, name, d.get("st"), d.get("note"))
+            return self._json({"ok": True})
+        if path == "/api/prof/open":
+            open_folder(self._dir(d))
+            return self._json({"ok": True})
+        if path == "/api/prof/delete":
+            sd = self._dir(d)
+            fp = self._file_path(d.get("name"), d.get("kind"), sd)
+            os.remove(fp)
+            if d.get("kind") == "stl":
+                suivi_set(sd, os.path.basename(fp), drop=True)
+            ST.log("Supprimé : " + os.path.basename(fp))
+            return self._json({"ok": True})
+        self._send(404, "introuvable")
+
+
+class QuietServer(ThreadingHTTPServer):
+    daemon_threads = True
+    # sous Windows, « reuse » laisserait deux STUMM ouvrir le même port : les élèves tomberaient sur l'un ou l'autre
+    allow_reuse_address = not sys.platform.startswith("win")
+    request_queue_size = 64
+
+
+def start_server(port):
+    last_err = None
+    for p in range(port, port + 25):
+        try:
+            srv = QuietServer(("0.0.0.0", p), Handler)
+            ST.port = p
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            return srv
+        except OSError as e:
+            last_err = e
+    raise last_err
+
+
+def student_urls():
+    return ["http://%s:%d" % (ip, ST.port) for ip in local_ips()]
+
+
+# ----------------------------------------------------------------------------------------------
+#  Fenêtre du professeur (PySide6, style néon)
+# ----------------------------------------------------------------------------------------------
+QSS_DARK = """
+QWidget{background:#0a0f1c;color:#e8eefc;font-family:'Segoe UI','Trebuchet MS';font-size:13px}
+QLabel#logo{font-size:34px;font-weight:800;letter-spacing:6px;color:#22e6ff}
+QLabel#sub{color:#8c9bbd;letter-spacing:3px;font-size:10px}
+QLabel#url{font-size:26px;font-weight:700;color:#22e6ff;background:#0f1830;border:1px solid #22e6ff;border-radius:14px;padding:12px 18px}
+QLabel#stat{background:#111829;border:1px solid #1f2d52;border-radius:12px;padding:10px 14px}
+QPushButton{background:#172036;border:1px solid #2a3a66;border-radius:10px;padding:8px 14px}
+QPushButton:hover{border:1px solid #22e6ff;background:#1b2a4a}
+QPushButton#main{background:#22e6ff;color:#04101c;font-weight:700;border:none}
+QPushButton#pink{background:#ff3df0;color:#fff;font-weight:700;border:none}
+QLineEdit{background:#0f1830;border:1px solid #2a3a66;border-radius:8px;padding:6px 8px}
+QListWidget{background:#0f1526;border:1px solid #1f2d52;border-radius:10px;padding:4px}
+QCheckBox{spacing:8px}
+"""
+QSS_LIGHT = QSS_DARK.replace("#0a0f1c", "#eef2fa").replace("#e8eefc", "#14213d").replace("#22e6ff", "#0a7cff").replace("#0f1830", "#ffffff") \
+    .replace("#111829", "#ffffff").replace("#172036", "#f1f4fb").replace("#1b2a4a", "#e3ebfb").replace("#2a3a66", "#b8c4e0").replace("#1f2d52", "#c9d3ea") \
+    .replace("#0f1526", "#ffffff").replace("#8c9bbd", "#5d6c8f").replace("#04101c", "#ffffff")
+
+
+def run_qt(args, smoke=False):
+    from PySide6 import QtCore, QtGui, QtWidgets
+
+    class Win(QtWidgets.QWidget):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle("STUMM — poste professeur")
+            self.resize(760, 640)
+            lay = QtWidgets.QVBoxLayout(self)
+            lay.setContentsMargins(22, 18, 22, 18)
+            lay.setSpacing(10)
+            head = QtWidgets.QHBoxLayout()
+            self.logo_lbl = QtWidgets.QLabel(); self.logo_lbl.setFixedSize(54, 54)
+            head.addWidget(self.logo_lbl)
+            col = QtWidgets.QVBoxLayout()
+            logo = QtWidgets.QLabel("STUMM"); logo.setObjectName("logo")
+            sub = QtWidgets.QLabel("ATELIER 3D · COLLÈGE SAINT-GILDAS"); sub.setObjectName("sub")
+            col.addWidget(logo); col.addWidget(sub)
+            head.addLayout(col); head.addStretch(1)
+            self.btn_theme = QtWidgets.QPushButton("☀ / ☾"); self.btn_theme.clicked.connect(self.toggle_theme)
+            head.addWidget(self.btn_theme)
+            lay.addLayout(head)
+            t = QtWidgets.QLabel("Adresse à taper par les élèves dans leur navigateur :")
+            lay.addWidget(t)
+            self.url = QtWidgets.QLabel(); self.url.setObjectName("url")
+            self.url.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            self.url.setAlignment(QtCore.Qt.AlignCenter)
+            lay.addWidget(self.url)
+            row = QtWidgets.QHBoxLayout()
+            b1 = QtWidgets.QPushButton("📋 Copier l'adresse"); b1.clicked.connect(self.copy_url)
+            b2 = QtWidgets.QPushButton("🔗 Créer le raccourci élève (.url)"); b2.clicked.connect(self.make_shortcut)
+            row.addWidget(b1); row.addWidget(b2); lay.addLayout(row)
+            self.stat = QtWidgets.QLabel(); self.stat.setObjectName("stat"); lay.addWidget(self.stat)
+            row2 = QtWidgets.QHBoxLayout()
+            self.cb = QtWidgets.QCheckBox("Réception des fichiers ouverte"); self.cb.setChecked(ST.accept); self.cb.toggled.connect(self.set_accept)
+            row2.addWidget(self.cb); row2.addStretch(1)
+            row2.addWidget(QtWidgets.QLabel("Séance :"))
+            self.lab = QtWidgets.QLineEdit(); self.lab.setPlaceholderText("ex. 5A (facultatif)"); self.lab.setFixedWidth(150); self.lab.setText(ST.seance_label); self.lab.editingFinished.connect(self.set_label)
+            row2.addWidget(self.lab)
+            lay.addLayout(row2)
+            self.folder = QtWidgets.QLabel(); self.folder.setWordWrap(True); lay.addWidget(self.folder)
+            row3 = QtWidgets.QHBoxLayout()
+            b3 = QtWidgets.QPushButton("📂 Ouvrir le dossier des STL"); b3.setObjectName("main"); b3.clicked.connect(lambda: open_folder(ST.seance_dir()))
+            b4 = QtWidgets.QPushButton("🖥 Page prof (navigateur)"); b4.setObjectName("pink"); b4.clicked.connect(self.open_prof)
+            b5 = QtWidgets.QPushButton("Changer de dossier…"); b5.clicked.connect(self.change_root)
+            row3.addWidget(b3); row3.addWidget(b4); row3.addWidget(b5); lay.addLayout(row3)
+            self.log = QtWidgets.QListWidget(); lay.addWidget(self.log, 1)
+            self.apply_theme()
+            self.timer = QtCore.QTimer(self); self.timer.timeout.connect(self.refresh); self.timer.start(1000)
+            self.refresh()
+            for st, tx in ST.events[-30:]:
+                self.log.addItem("%s  %s" % (st, tx))
+
+        def apply_theme(self):
+            self.setStyleSheet(QSS_DARK if ST.theme == "dark" else QSS_LIGHT)
+
+        def toggle_theme(self):
+            ST.theme = "light" if ST.theme == "dark" else "dark"; ST.persist(); self.apply_theme()
+
+        def copy_url(self):
+            QtWidgets.QApplication.clipboard().setText(student_urls()[0])
+
+        def make_shortcut(self):
+            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Enregistrer le raccourci", os.path.join(os.path.expanduser("~"), "STUMM.url"), "Raccourci Internet (*.url)")
+            if path:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("[InternetShortcut]\nURL=%s\n" % student_urls()[0])
+
+        def set_accept(self, v):
+            ST.accept = bool(v); ST.log("Réception des fichiers : " + ("ouverte" if v else "en pause"))
+
+        def set_label(self):
+            if safe_part(self.lab.text(), 24) == ST.seance_label:
+                return
+            ST.seance_label = safe_part(self.lab.text(), 24); ST.persist(); ST.log("Séance : " + ST.seance())
+
+        def open_prof(self):
+            webbrowser.open("http://127.0.0.1:%d/prof" % ST.port)
+
+        def change_root(self):
+            d = QtWidgets.QFileDialog.getExistingDirectory(self, "Dossier de réception des STL", ST.root)
+            if d:
+                ST.root = d; ST.persist(); ST.log("Dossier : " + d)
+
+        def refresh(self):
+            # la page prof peut avoir changé ces réglages : la fenêtre suit
+            if self.cb.isChecked() != ST.accept:
+                self.cb.blockSignals(True); self.cb.setChecked(ST.accept); self.cb.blockSignals(False)
+            if not self.lab.hasFocus() and self.lab.text() != ST.seance_label:
+                self.lab.setText(ST.seance_label)
+            urls = student_urls()
+            self.url.setText("   ".join(urls) if len(urls) <= 2 else urls[0] + "   (+%d autres)" % (len(urls) - 1))
+            self.url.setToolTip("\n".join(urls))
+            now = time.time()
+            with ST.lock:
+                online = sum(1 for s in ST.students.values() if now - s.get("last", 0) < 40)
+                total = len(ST.students)
+                evs = ST.new_events[:]; ST.new_events.clear()
+            nfiles = 0
+            try:
+                nfiles = len([f for f in os.listdir(ST.seance_dir()) if f.lower().endswith(".stl")])
+            except Exception:
+                pass
+            self.stat.setText("👥 %d élève(s) connecté(s) · %d vu(s) aujourd'hui      📦 %d fichier(s) STL reçu(s)" % (online, total, nfiles))
+            self.folder.setText("Dossier de la séance : " + ST.seance_dir())
+            for st, tx in evs:
+                self.log.addItem("%s  %s" % (st, tx)); self.log.scrollToBottom()
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    w = Win()
+    try:
+        from PySide6 import QtSvg
+        r = QtSvg.QSvgRenderer(QtCore.QByteArray(asset("logo.svg")))
+        pm = QtGui.QPixmap(128, 128); pm.fill(QtCore.Qt.transparent)
+        pt = QtGui.QPainter(pm); r.render(pt); pt.end()
+        w.setWindowIcon(QtGui.QIcon(pm)); app.setWindowIcon(QtGui.QIcon(pm))
+        w.logo_pm = pm.scaled(52, 52, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+        w.logo_lbl.setPixmap(w.logo_pm)
+    except Exception:
+        pass
+    w.show()
+    if smoke:
+        QtCore.QTimer.singleShot(1800, app.quit)
+    return app.exec()
+
+
+# ----------------------------------------------------------------------------------------------
+#  Programme principal
+# ----------------------------------------------------------------------------------------------
+
+
+def main():
+    if len(sys.argv) >= 4 and sys.argv[1] == "--runpy":
+        run_child(sys.argv[2], sys.argv[3])
+        return
+    import argparse
+    ap = argparse.ArgumentParser(description="STUMM — atelier 3D en réseau local")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--console", action="store_true", help="pas de fenêtre")
+    ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--dossier", help="dossier de réception des STL")
+    ap.add_argument("--smoke", action="store_true", help=argparse.SUPPRESS)
+    args = ap.parse_args()
+    if args.dossier:
+        ST.root = args.dossier
+    os.makedirs(ST.root, exist_ok=True)
+    start_server(args.port)
+    ST.log("Serveur démarré sur le port %d" % ST.port)
+    print("=" * 64)
+    print(" STUMM %s — serveur démarré" % VERSION)
+    for u in student_urls():
+        print("  Adresse élèves :", u)
+    print("  Page prof      : http://127.0.0.1:%d/prof" % ST.port)
+    print("  Dossier STL    :", ST.seance_dir())
+    print("=" * 64)
+    if not args.no_browser and not args.smoke:
+        threading.Timer(1.2, lambda: webbrowser.open("http://127.0.0.1:%d/prof" % ST.port)).start()
+    if not args.console:
+        try:
+            import PySide6  # noqa
+            return run_qt(args, args.smoke)
+        except ImportError:
+            print("(PySide6 absent : mode console. Installe-le avec « pip install PySide6 » pour avoir la fenêtre.)")
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+
+
+# ==============================================================================================
+#  Ressources intégrées (générées automatiquement — ne pas modifier)
+# ==============================================================================================
+ASSET_GZ = {}
+
+
+if __name__ == "__main__":
+    main()

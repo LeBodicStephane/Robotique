@@ -1,0 +1,2143 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ESSAIM — jeu de robots qui coopèrent (un seul fichier, aucune installation).
+
+  1. Le prof lance ce script (Thonny : bouton « Run », ou  python serveur_essaim.py [port]).
+  2. Il affiche deux adresses :
+        - l'ÉCRAN du jeu  : http://192.168.x.x:8765   (à projeter / ouvrir dans le navigateur)
+        - les ROBOTS      : 192.168.x.x               (l'adresse que les élèves mettent dans leur programme)
+  3. Chaque élève ouvre  /eleve  : il règle et programme son robot en blocs (mode ÉQUIPIERS) ou son essaim entier (mode CAPITAINES).
+     En option : Python, avec  essaim.py  et  mon_robot.py  (liens sur la page élève).
+  4. Le prof clique sur « LANCER » : les robots jouent TOUT SEULS, avec ce que chaque élève a programmé.
+
+Règle d'or : un robot seul ne gagne pas. Il faut partager ce qu'on voit, s'entraider et se répartir les rôles.
+"""
+import asyncio, base64, hashlib, json, os, random, re, socket, struct, sys, threading, time, types, zlib
+for _n in ('stdout', 'stderr'):                       # .exe Windows : sortie en cp1252 ou absente -> les « ✔ » faisaient planter les robots
+    _f = getattr(sys, _n, None)
+    try:
+        if _f is None: setattr(sys, _n, open(os.devnull, 'w', encoding='utf-8'))
+        else: _f.reconfigure(encoding='utf-8', errors='replace')
+    except Exception: pass
+from urllib.parse import urlparse, parse_qs
+
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+RPORT = PORT + 1                                   # port des robots (programmes des élèves)
+TICK = float(os.environ.get('ESSAIM_TICK', '0.25'))  # durée d'un tour (secondes)
+TPS = 4                                            # tours par seconde "de jeu" (la durée du match est donnée en secondes de jeu)
+W, H = 36, 22
+MAXBOTS = int(os.environ.get('ESSAIM_MAX', '30'))
+GUID = b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+DIRS = {'N': (0, -1), 'S': (0, 1), 'E': (1, 0), 'O': (-1, 0)}
+STATS = ('vision', 'vitesse', 'force', 'batterie', 'radio')
+POINTS = 10
+LOCAL_PROF = os.environ.get('ESSAIM_LOCAL_PROF', '1') != '0'   # le PC du serveur est automatiquement « prof »
+PIN = os.environ.get('ESSAIM_PIN') or ''.join(random.choice('0123456789') for _ in range(4))   # code prof (écran de contrôle depuis un autre PC)
+
+def now(): return time.strftime('%H:%M:%S')
+
+# ───────────── WebSocket minimal ─────────────
+def frame(op, data=b''):
+    n = len(data)
+    h = bytes([0x80 | op])
+    if n < 126: h += bytes([n])
+    elif n < 65536: h += bytes([126]) + struct.pack('>H', n)
+    else: h += bytes([127]) + struct.pack('>Q', n)
+    return h + data
+
+def unmask(data, mask):
+    n = len(data)
+    if not n: return data
+    m = (mask * (n // 4 + 1))[:n]
+    return (int.from_bytes(data, 'big') ^ int.from_bytes(m, 'big')).to_bytes(n, 'big')
+
+async def read_frame(reader):
+    h = await reader.readexactly(2)
+    fin, op, ln, masked = h[0] >> 7, h[0] & 15, h[1] & 127, h[1] >> 7
+    if ln == 126: ln = struct.unpack('>H', await reader.readexactly(2))[0]
+    elif ln == 127: ln = struct.unpack('>Q', await reader.readexactly(8))[0]
+    if ln > 1 << 20: raise ConnectionError('trop gros')
+    mask = await reader.readexactly(4) if masked else None
+    data = await reader.readexactly(ln) if ln else b''
+    if mask: data = unmask(data, mask)
+    return fin, op, data
+
+class Peer:
+    def __init__(self, writer):
+        self.writer = writer; self.token = None; self.alive = True; self.prof = False; self.essai = None; self.cle = ''
+    def send_text(self, text, droppable=False):
+        if not self.alive: return
+        try:
+            if droppable and self.writer.transport.get_write_buffer_size() > 150000: return
+            self.writer.write(frame(1, text.encode('utf-8')))
+        except Exception:
+            self.alive = False
+
+
+
+def send(peer, obj): peer.send_text(json.dumps(obj, separators=(',', ':')))
+
+# ═════════════════════════ Robots & monde ═════════════════════════
+from collections import deque
+DIM = {'petit': (36, 22, 3), 'moyen': (60, 34, 5), 'grand': (90, 50, 7)}     # largeur, hauteur, côté des bases
+CARTES = ('hasard', 'plaine', 'labyrinthe', 'salles', 'grottes')
+DEFIS = ('blesses', 'ravit', 'balises', 'liaison', 'jam')
+RADIOS = {'normale': 1.0, 'courte': .5, 'silence': 0.0}      # portée radio du match (silence : on ne se parle qu'à la base, ou par les traces)
+BASE_R = {'petit': 10, 'moyen': 13, 'grand': 16}             # portée de l'antenne de la base
+T_LIAISON = 20                                               # une liaison tenue rapporte 1 point tous les 20 tours (5 s)
+SIGNAUX = ('etoile', 'triangle', 'rond', 'carre')
+AGE_MSG = 24                                                 # un message circule pendant 6 s au maximum
+PHE_MAX = 240                                                # une trace s'efface en 60 s
+BID = {'A': -1, 'B': -2}                                     # numéro « radio » de l'antenne de chaque base
+PTS_BALISE = 4
+RES_RAVIT = 150
+D4 = ((0, -1), (0, 1), (1, 0), (-1, 0))
+
+class Bot:
+    def __init__(s, bid, nom, eq, st, writer):
+        s.id, s.nom, s.eq, s.st, s.writer = bid, nom, eq, st, writer
+        s.conn = True; s.agent = None; s.pg = None; s.joueur = ''; s.role = 0; s.blocs = False
+        s.reset()
+    def reset(s):
+        s.x = s.y = 0; s.energie = s.emax; s.credit = 1.0; s.porte = None
+        s.pending = None; s.act = None; s.seen = set(); s.cmem = {}; s.msgs_out = []
+        s.livre = 0; s.last = '—'; s.note = ''
+        s.known = set(); s.fresh = set(); s.inbox = []; s.k = ''; s.jam = False
+        s.q = dict(env=0, recu=0, relais=0, decouv=0, relie=0, seul=0, coop=0, bal=0, ant=0)      # bilan de coopération
+    @property
+    def vision(s): return 2 + s.st['vision']                # rayon de vue (cases)
+    @property
+    def emax(s): return 60 + 25 * s.st['batterie']
+    @property
+    def radio(s): return 3 + 3 * s.st['radio']              # portée radio (cases)
+    @property
+    def cspeed(s): return 0.35 + 0.13 * s.st['vitesse']     # "crédit de mouvement" gagné par tour
+    @property
+    def force(s): return s.st['force']
+
+def d2(ax, ay, bx, by): return (ax - bx) ** 2 + (ay - by) ** 2
+
+def make_bases(W, H, b):
+    return {'A': (1, H // 2 - b // 2, b, b), 'B': (W - 1 - b, H // 2 - b // 2, b, b)}
+
+DIFFS = {
+    'facile':    {'walls': 12, 'crates': [2, 2, 2, 2, 2, 4, 4, 4], 'coef': 1.2, 'mix': ((2, .6), (4, .4))},
+    'moyen':     {'walls': 18, 'crates': [2, 2, 2, 2, 4, 4, 4, 4, 7, 7], 'coef': 1.6, 'mix': ((2, .4), (4, .4), (7, .2))},
+    'difficile': {'walls': 26, 'crates': [2, 2, 2, 4, 4, 4, 4, 4, 7, 7, 7, 7], 'coef': 2.0, 'mix': ((2, .25), (4, .4), (7, .35))},
+}
+
+# ───────── aides de navigation pour les robots « agents » (mode expert : beaucoup de robots, calculs partagés) ─────────
+class Nav:
+    """Cartes de distances (BFS) partagées par tous les robots d'un même réseau radio : bien plus rapide que un BFS par robot."""
+    def __init__(s): s.cache = {}; s.fr = {}
+    def champ(s, key, cible, W, H, murs, tick, ttl=6):
+        k = (key, cible); e = s.cache.get(k)
+        if e and tick - e[0] < ttl: return e[1]
+        d = {cible: 0}; dq = deque([cible])
+        while dq:
+            c = dq.popleft(); x, y = c; nd = d[c] + 1
+            for dx, dy in D4:
+                n = (x + dx, y + dy)
+                if 0 <= n[0] < W and 0 <= n[1] < H and n not in d and n not in murs:
+                    d[n] = nd; dq.append(n)
+        s.cache[k] = (tick, d)
+        if len(s.cache) > 70:
+            for kk in sorted(s.cache, key=lambda q: s.cache[q][0])[:25]: del s.cache[kk]
+        return d
+    def frontiere(s, key, vu, W, H, murs, tick, ttl=3):
+        e = s.fr.get(key)
+        if e and tick - e[0] < ttl: return e[1]
+        d = {}; dq = deque()
+        for c in vu:
+            if c in murs: continue
+            x, y = c
+            for dx, dy in D4:
+                n = (x + dx, y + dy)
+                if 0 <= n[0] < W and 0 <= n[1] < H and n not in vu:
+                    d[c] = 0; dq.append(c); break
+        while dq:
+            c = dq.popleft(); x, y = c; nd = d[c] + 1
+            for dx, dy in D4:
+                n = (x + dx, y + dy)
+                if n in vu and n not in d and n not in murs:
+                    d[n] = nd; dq.append(n)
+        s.fr[key] = (tick, d)
+        return d
+
+class Game:
+    def __init__(s, cfg, bots):
+        s.cfg = cfg; s.bots = bots; s.byid = {b.id: b for b in bots}
+        s.two = cfg['equipes'] == 2
+        s.W, s.H, bs = DIM[cfg.get('taille', 'petit')]
+        s.bases = make_bases(s.W, s.H, bs)
+        s.defis = set(cfg.get('defis', [])) & set(DEFIS)
+        s.tick = 0
+        s.total_ticks = int(cfg['duree'] * TPS)
+        s.rng = random.Random()
+        s.scores = {'A': 0, 'B': 0}
+        s.msgs = []                     # messages envoyés ce tour
+        s.mail = []; s.nmail = 0; s.sauts = []; s.maj_mail = {}; s.evts = []; s.nouv = []   # courrier radio en route, sauts et événements à dessiner
+        s.rk = RADIOS.get(cfg.get('radio', 'normale'), 1.0); s.br = BASE_R[cfg.get('taille', 'petit')]
+        s.bk = {'A': {'known': set(), 'cmem': {}}, 'B': {'known': set(), 'cmem': {}}}       # ce que sait la base
+        s.phe = {'A': {}, 'B': {}}; s.vueq = {'A': set(), 'B': set()}; s.vuv = {'A': 0, 'B': 0}; s.vue_env = {'A': -1, 'B': -1}
+        s.bilan = {q: dict(msg=0, recus=0, sauts=0, relais=0, fusions=0, coop=0, solo=0, relie=0, lien=0, iles=0) for q in 'AB'}
+        s.pt_liaison = {'A': 0, 'B': 0}; s.drapeaux = {}
+        s.over = False; s.result = None
+        s.nav = Nav()
+        s.gen_map()
+        s.place_bots()
+        s.total_w = sum(c['pts'] for c in s.crates.values()) + PTS_BALISE * len(s.bal)
+        s.essai = False
+
+    def in_base(s, eq, x, y):
+        x0, y0, w, h = s.bases[eq]
+        return x0 <= x < x0 + w and y0 <= y < y0 + h
+
+    def near_base(s, x, y, m):
+        for eq in (('A', 'B') if s.two else ('A',)):
+            x0, y0, w, h = s.bases[eq]
+            if x0 - m <= x < x0 + w + m and y0 - m <= y < y0 + h + m: return True
+        return False
+
+    # ───── générateurs de murs (renvoient les murs de la zone de jeu ; en mode 2 équipes on ne garde que la moitié gauche, puis miroir) ─────
+    def m_hasard(s, rng, W, H, xmax, D, sc, frac=1.0):
+        walls = set()
+        n = int(D['walls'] * sc * frac) // (2 if s.two else 1)
+        for _ in range(n):
+            w, h = rng.choice([(1, 1), (1, 2), (2, 1), (2, 2), (1, 3), (3, 1), (2, 3)])
+            x, y = rng.randrange(1, max(2, xmax - w)), rng.randrange(0, H - h + 1)
+            walls.update((x + i, y + j) for i in range(w) for j in range(h))
+        return walls
+    def m_plaine(s, rng, W, H, xmax, D, sc): return s.m_hasard(rng, W, H, xmax, D, sc, 0.35)
+
+    def m_labyrinthe(s, rng, W, H, xmax, D, sc):
+        cw = (xmax // 3) if s.two else (W - 1) // 3
+        ch = (H - 1) // 3
+        walls = {(x, y) for x in range(xmax) for y in range(H)}
+        def bloc(i, j):
+            for dx in (0, 1):
+                for dy in (0, 1): walls.discard((1 + 3 * i + dx, 1 + 3 * j + dy))
+        def passage(i, j, vert):                       # ouvre le mur entre la case (i,j) et sa voisine de droite / du bas
+            for k in (0, 1):
+                walls.discard((3 + 3 * i, 1 + 3 * j + k) if not vert else (1 + 3 * i + k, 3 + 3 * j))
+        for i in range(cw):
+            for j in range(ch): bloc(i, j)
+        vus = {(0, 0)}; pile = [(0, 0)]
+        while pile:                                    # labyrinthe parfait (DFS)
+            i, j = pile[-1]
+            vois = [(i + a, j + b) for a, b in D4 if 0 <= i + a < cw and 0 <= j + b < ch and (i + a, j + b) not in vus]
+            if not vois: pile.pop(); continue
+            n = rng.choice(vois); vus.add(n); pile.append(n)
+            if n[0] != i: passage(min(i, n[0]), j, False)
+            else: passage(i, min(j, n[1]), True)
+        for i in range(cw):                            # quelques raccourcis pour créer des boucles
+            for j in range(ch):
+                if i + 1 < cw and rng.random() < .22: passage(i, j, False)
+                if j + 1 < ch and rng.random() < .22: passage(i, j, True)
+        return walls
+
+    def m_salles(s, rng, W, H, xmax, D, sc):
+        walls = set()
+        for x in range(W): walls |= {(x, 0), (x, H - 1)}
+        for y in range(H): walls |= {(0, y), (W - 1, y)}
+        rw, rh = max(8, round(W / 5)), max(7, round(H / 4))
+        xs = list(range(rw, W - 3, rw)); ys = list(range(rh, H - 3, rh))
+        for x in xs:
+            seg = [0] + ys + [H - 1]
+            for a, b in zip(seg, seg[1:]):
+                for y in range(a, b + 1): walls.add((x, y))
+                for _ in range(1 if b - a < 10 else 2):
+                    d = rng.randrange(a + 1, max(a + 2, b - 1)); walls.discard((x, d)); walls.discard((x, d + 1))
+        for y in ys:
+            seg = [0] + xs + [W - 1]
+            for a, b in zip(seg, seg[1:]):
+                for x in range(a, b + 1): walls.add((x, y))
+                for _ in range(1 if b - a < 10 else 2):
+                    d = rng.randrange(a + 1, max(a + 2, b - 1)); walls.discard((d, y)); walls.discard((d + 1, y))
+        return walls
+
+    def m_grottes(s, rng, W, H, xmax, D, sc):
+        g = [[rng.random() < .43 for _ in range(W)] for _ in range(H)]
+        for _ in range(4):
+            n = [[False] * W for _ in range(H)]
+            for y in range(H):
+                for x in range(W):
+                    c = 0
+                    for dy in (-1, 0, 1):
+                        for dx in (-1, 0, 1):
+                            if dx or dy:
+                                xx, yy = x + dx, y + dy
+                                if not (0 <= xx < W and 0 <= yy < H) or g[yy][xx]: c += 1
+                    n[y][x] = c >= 5
+            g = n
+        return {(x, y) for y in range(H) for x in range(W) if g[y][x] or x in (0, W - 1) or y in (0, H - 1)}
+
+    # ───── génération de la carte ─────
+    def gen_map(s):
+        rng = s.rng; W, H = s.W, s.H; D = DIFFS[s.cfg['diff']]
+        kind = s.cfg.get('carte', 'hasard')
+        if kind not in CARTES: kind = 'hasard'
+        xmax = W // 2 if s.two else W
+        sc = W * H / (36 * 22)
+        seen = None
+        for _attempt in range(60):
+            walls = getattr(s, 'm_' + kind)(rng, W, H, xmax, D, sc)
+            if s.two:
+                walls = {c for c in walls if c[0] < W // 2}
+                walls |= {(W - 1 - x, y) for x, y in walls}
+                for y in range(H):                      # ouvertures au centre (labyrinthes, salles…)
+                    if (W // 2 - 3, y) not in walls and (W // 2 + 2, y) not in walls:
+                        for x in range(W // 2 - 2, W // 2 + 2): walls.discard((x, y))
+            walls = {c for c in walls if not s.near_base(c[0], c[1], 2)}
+            start = (s.bases['A'][0] + s.bases['A'][2] // 2, s.bases['A'][1] + s.bases['A'][3] // 2)
+            seen = {start}; st = [start]
+            while st:
+                cx, cy = st.pop()
+                for dx, dy in D4:
+                    n = (cx + dx, cy + dy)
+                    if 0 <= n[0] < W and 0 <= n[1] < H and n not in walls and n not in seen:
+                        seen.add(n); st.append(n)
+            bb = s.bases['B']
+            if s.two and (bb[0] + bb[2] // 2, bb[1] + bb[3] // 2) not in seen: continue
+            if len(seen) < .35 * W * H: continue
+            break
+        for x in range(W):
+            for y in range(H):
+                if (x, y) not in seen: walls.add((x, y))
+        s.walls = walls; s.free = seen
+        s.place_things(seen)
+
+    def place_things(s, seen):
+        rng = s.rng; W, H = s.W, s.H; D = DIFFS[s.cfg['diff']]
+        nb = max(1, len(s.bots))
+        bm = max(5, s.bases['A'][2] + 2)
+        cand = [c for c in seen if not s.near_base(c[0], c[1], bm)
+                and sum(((c[0] + dx, c[1] + dy) in seen) for dx, dy in D4) >= 3]
+        if s.two: cand = [c for c in cand if c[0] < W // 2 - 2]
+        rng.shuffle(cand)
+        placed = []; s.crates = {}; s.bal = {}; s.rav = {}; s.ant = []; s.zones = []; nid = [0]
+        def place(n, mind, ok=lambda c: True):
+            """Choisit n cases libres éloignées de mind (distance²) des objets déjà posés. Renvoie la liste."""
+            out = []
+            for md in (mind, max(2, mind // 2), 2):
+                for c in cand:
+                    if len(out) >= n: break
+                    if c in placed or not ok(c): continue
+                    if all(d2(c[0], c[1], p[0], p[1]) >= md for p in placed):
+                        placed.append(c); out.append(c)
+                if len(out) >= n: break
+            return out
+        def ajoute(table, pos, mirror, **kw):
+            nid[0] += 1; o = dict(id=nid[0], x=pos[0], y=pos[1], **kw); table[nid[0]] = o
+            if mirror:
+                nid[0] += 1; o2 = dict(o, id=nid[0], x=W - 1 - pos[0]);
+                for k, v in o.items():
+                    if isinstance(v, set): o2[k] = set()
+                table[nid[0]] = o2
+        # antennes de liaison : au milieu du terrain (à égale distance des deux bases)
+        if 'liaison' in s.defis:
+            n_l = {'petit': 1, 'moyen': 2, 'grand': 3}[s.cfg.get('taille', 'petit')]
+            bx = s.bases['A'][0] + s.bases['A'][2] // 2; by = H // 2
+            if s.two: cl = [c for c in seen if c[0] in (W // 2, W // 2 - 1)]
+            else: cl = [c for c in seen if c[0] > W * .55 and c in cand] or list(seen)
+            cl = [c for c in cl if sum(((c[0] + dx, c[1] + dy) in seen) for dx, dy in D4) >= 3] or cl
+            rng.shuffle(cl)
+            for md in (12, 8, 4, 1):
+                for c in cl:
+                    if len(s.ant) >= n_l: break
+                    if all(abs(c[1] - q['y']) >= md for q in s.ant): s.ant.append({'x': c[0], 'y': c[1], 'eq': ''}); placed.append(c)
+        # zones brouillées : la radio y passe très mal
+        if 'jam' in s.defis:
+            n_z = {'petit': 1, 'moyen': 2, 'grand': 3}[s.cfg.get('taille', 'petit')]; rz = {'petit': 4, 'moyen': 5, 'grand': 7}[s.cfg.get('taille', 'petit')]
+            for _ in range(n_z):
+                x = rng.randrange(W // 4, max(W // 4 + 1, W // 2 - rz)) if s.two else rng.randrange(W // 4, W - 5); y = rng.randrange(3, H - 3)
+                s.zones.append([x, y, rz])
+                if s.two: s.zones.append([W - 1 - x, y, rz])
+        # caisses
+        n_c = max(len(D['crates']), round(D['coef'] * nb))
+        ws = []
+        for w, p in D['mix']: ws += [w] * round(n_c * p)
+        while len(ws) < n_c: ws.append(2)
+        ws = sorted(ws[:n_c], reverse=True)
+        if s.two: ws = ws[::2]
+        for w in ws:
+            for pos in place(1, 9):
+                ajoute(s.crates, pos, s.two, w=w, pts=w, k='c', grab=set(), eq=None, liv=False)
+        # blessés : 1 porteur (poids 1) ou 2 (poids 3)
+        if 'blesses' in s.defis:
+            n_b = max(2, round(.5 * nb)); n_b = n_b // 2 if s.two else n_b
+            for i in range(max(1, n_b)):
+                w, pts = (1, 5) if rng.random() < .65 else (3, 9)
+                for pos in place(1, 12): ajoute(s.crates, pos, s.two, w=w, pts=pts, k='b', grab=set(), eq=None, liv=False)
+        if 'balises' in s.defis:
+            n_a = max(3, round(.45 * nb)); n_a = (n_a + 1) // 2 if s.two else n_a
+            for i in range(n_a):
+                for pos in place(1, 25): ajoute(s.bal, pos, s.two, eq=None)
+        if 'ravit' in s.defis:
+            n_r = max(2, round(.3 * nb)); n_r = (n_r + 1) // 2 if s.two else n_r
+            for i in range(n_r):
+                for pos in place(1, 40, lambda c: not s.near_base(c[0], c[1], 9)): ajoute(s.rav, pos, s.two, res=RES_RAVIT)
+
+    def place_bots(s):
+        occ = set()
+        for eq in ('A', 'B'):
+            members = [b for b in s.bots if b.eq == eq]
+            if not members: continue
+            x0, y0, w, h = s.bases[eq]
+            cx, cy = x0 + w // 2, y0 + h // 2
+            cells = sorted([c for c in s.free if abs(c[0] - cx) <= w // 2 + 7 and abs(c[1] - cy) <= h // 2 + 7],
+                           key=lambda c: d2(c[0], c[1], cx, cy))
+            for b in members:
+                b.reset()
+                c = next(c for c in cells if c not in occ)
+                occ.add(c); b.x, b.y = c
+
+    # ───── utilitaires ─────
+    def occupied(s, x, y, ignore_bots=(), ignore_crates=()):
+        for b in s.bots:
+            if b.id not in ignore_bots and b.x == x and b.y == y: return True
+        for c in s.crates.values():
+            if not c['liv'] and c['id'] not in ignore_crates and c['x'] == x and c['y'] == y: return True
+        return False
+    def free_cell(s, x, y): return (x, y) in s.free
+
+    def portee(s, b):
+        """Portée radio réelle d'un robot à cet instant."""
+        return b.radio * s.rk * (.4 if b.jam else 1)
+    def links(s):
+        """Réseau radio : deux coéquipiers se parlent si la distance <= portée du plus puissant des deux (du plus faible si l'un est brouillé).
+        L'antenne de la base fait partie du réseau de son équipe (numéros -1 et -2)."""
+        live = [b for b in s.bots if b.conn]
+        for b in live: b.jam = any(d2(b.x, b.y, z[0], z[1]) <= z[2] ** 2 for z in s.zones)
+        adj = {b.id: [] for b in live}; pairs = []
+        for q in ('A', 'B') if s.two else ('A',): adj[BID[q]] = []
+        P = [(b.id, b.eq, b.x, b.y, s.portee(b), b.jam) for b in live]
+        if s.rk > 0:
+            for i, (ia, qa, ax, ay, ra, ja) in enumerate(P):
+                for ib, qb, bx, by, rb, jb in P[i + 1:]:
+                    if qa != qb: continue
+                    r = (ra if ra < rb else rb) if (ja or jb) else (ra if ra > rb else rb)
+                    if (ax - bx) ** 2 + (ay - by) ** 2 <= r * r:
+                        adj[ia].append(ib); adj[ib].append(ia); pairs.append((ia, ib))
+        for b in live:                                   # liaison avec la base
+            x0, y0, w, h = s.bases[b.eq]; r = 0
+            if s.rk > 0:
+                r = s.br * (s.rk if s.rk < 1 else 1); r = min(r, s.portee(b)) if b.jam else max(r, s.portee(b))
+            if d2(b.x, b.y, x0 + w // 2, y0 + h // 2) <= r * r or s.in_base(b.eq, b.x, b.y):
+                k = BID[b.eq]; adj[k].append(b.id); adj[b.id].append(k); pairs.append((k, b.id))
+        comp = {}; k = 0
+        for u0 in adj:
+            if u0 in comp: continue
+            k += 1; comp[u0] = k; st = [u0]
+            while st:
+                u = st.pop()
+                for v in adj[u]:
+                    if v not in comp: comp[v] = k; st.append(v)
+        s.adj = adj
+        return comp, pairs
+
+    # ───── le courrier radio : un message saute d'un robot à l'autre, UN SAUT PAR TOUR ─────
+    def poste(s, de, nom, eq, txt, kind='txt', dest='tous', role=None, joueur='', x=0, y=0, ordre=None):
+        s.nmail += 1
+        m = {'id': s.nmail, 'de': de, 'nom': nom, 'eq': eq, 'txt': txt, 'k': kind, 'dest': dest, 'role': role, 'j': joueur, 'x': x, 'y': y,
+             't0': s.tick, 'got': {de: 0}, 'front': [de], 'ordre': ordre}
+        s.mail.append(m); s.nouv.append([m['id'], nom, eq, txt, kind, dest]); s.bilan[eq]['msg'] += 1
+        if de in s.byid: s.byid[de].q['env'] += 1
+        return m
+    def concerne(s, m, b):
+        if m['dest'] == 'role': return b.joueur == m['j'] and (m['role'] is None or b.role == m['role'])
+        return True
+    def propage(s):
+        reste = []
+        for m in s.mail:
+            age = s.tick - m['t0']; got = m['got']
+            if age > AGE_MSG: continue
+            front = m['front'] if age % 4 else list(got)          # de temps en temps tout le monde répète : un robot qui revient à portée l'entend aussi
+            if m['dest'] == 'voisins' and age > 0: continue
+            nf = []
+            for u in front:
+                h = got[u]
+                if h > age and u != m['de']: continue
+                for v in s.adj.get(u, ()):
+                    if v in got: continue
+                    got[v] = h + 1; nf.append(v)
+                    if len(s.sauts) < 260: s.sauts.append([m['id'], u, v, m['k']])
+                    B = s.bilan[m['eq']]
+                    if h + 1 > B['sauts']: B['sauts'] = h + 1
+                    if u != m['de']:
+                        B['relais'] += 1
+                        if u in s.byid: s.byid[u].q['relais'] += 1
+                    b = s.byid.get(v)
+                    if b is None: continue
+                    b.q['recu'] += 1; B['recus'] += 1
+                    if not s.concerne(m, b): continue
+                    if m['ordre'] is not None:
+                        if b.pg is not None and hasattr(b.pg, 'recoit_ordre'): b.pg.recoit_ordre(m['ordre'], s.tick)
+                    else: b.inbox.append(m)
+            m['front'] = nf
+            if nf: s.maj_mail[m['id']] = [m['id'], sum(1 for i in got if i > 0) - (1 if m['de'] > 0 else 0), max(got.values())]
+            reste.append(m)
+        s.mail = reste[-160:]
+
+    # ───── un tour de jeu ─────
+    def step(s):
+        s.tick += 1; s.msgs = []
+        bots = s.bots; W, H = s.W, s.H
+        for b in bots:
+            b.act = b.pending if b.conn else None; b.pending = None
+            a0 = b.act or {}
+            b.k = str(a0.get('k', ''))[:12]
+            b.last = (a0.get('a') or 'attendre') + (' ' + str(a0.get('d')) if a0.get('a') == 'avancer' and a0.get('d') else '') if b.conn else 'déconnecté'
+            b.note = str(a0.get('note', ''))[:80]
+            b.credit = min(1.5, b.credit + b.cspeed * (1.0 if b.energie > 0 else 0.25))   # batterie vide : mode survie (très lent)
+        for b in bots:                                  # messages : ils partent du robot et sautent de voisin en voisin (voir propage)
+            a = b.act
+            if a and a.get('msg'):
+                txt = str(a['msg'])[:60]; p = txt.split()
+                kd = 'aide' if p[:1] == ['AIDE'] else p[1] if p[:1] == ['SIG'] and len(p) > 1 and p[1] in SIGNAUX else 'txt'
+                de = str(a.get('dest', 'tous'))
+                s.poste(b.id, b.nom, b.eq, txt, kd, de if de in ('tous', 'voisins', 'role') else 'tous', role=b.role, joueur=b.joueur, x=b.x, y=b.y)
+            if a and a.get('trace'): s.phe[b.eq][(b.x, b.y)] = PHE_MAX
+        for ph in s.phe.values():                       # les traces s'évaporent, comme les phéromones des fourmis
+            for c in [c for c, v in ph.items() if v <= 1]: del ph[c]
+            for c in ph: ph[c] -= 1
+        for b in bots:                                  # saisir / lâcher
+            a = b.act or {}
+            if a.get('a') == 'lacher' and b.porte is not None:
+                s.release(b)
+            elif a.get('a') == 'saisir' and b.porte is None:
+                for c in s.crates.values():
+                    if c['liv']: continue
+                    if abs(c['x'] - b.x) + abs(c['y'] - b.y) == 1 and (c['eq'] in (None, b.eq) or not c['grab']):
+                        c['grab'].add(b.id); c['eq'] = b.eq; b.porte = c['id']; break
+        voted = set()                                   # mouvement : d'abord les caisses portées
+        for c in list(s.crates.values()):
+            if c['liv'] or not c['grab']: continue
+            gs = [s.byid[i] for i in c['grab'] if i in s.byid]
+            force = {}
+            for g in gs:
+                a = g.act or {}
+                if a.get('a') == 'avancer' and a.get('d') in DIRS and g.credit >= 1:
+                    force[a['d']] = force.get(a['d'], 0) + g.force
+            if not force: continue
+            d = max(force, key=force.get)
+            if force[d] < c['w']: continue
+            dx, dy = DIRS[d]
+            members = set(c['grab'])
+            for px, py in [(c['x'] + dx, c['y'] + dy)] + [(g.x + dx, g.y + dy) for g in gs]:      # un coéquipier dans le passage ? il s'écarte s'il peut
+                q = next((q for q in bots if q.x == px and q.y == py and q.eq == c['eq'] and q.porte is None and q.id not in members), None)
+                if q is None: continue
+                vois = [(q.x + ex, q.y + ey) for ex, ey in D4 if (ex, ey) != (-dx, -dy)]; s.rng.shuffle(vois)
+                pris = {(g.x + dx, g.y + dy) for g in gs} | {(c['x'] + dx, c['y'] + dy)}
+                for n in vois:
+                    if n not in pris and s.free_cell(*n) and not s.occupied(*n): q.x, q.y = n; break
+            if not (s.free_cell(c['x'] + dx, c['y'] + dy) and not s.occupied(c['x'] + dx, c['y'] + dy, members, {c['id']})): continue
+            c['x'] += dx; c['y'] += dy
+            for g in gs:
+                if s.free_cell(g.x + dx, g.y + dy) and not s.occupied(g.x + dx, g.y + dy, members, {c['id']}):
+                    g.x += dx; g.y += dy
+                a = g.act or {}
+                if a.get('a') == 'avancer' and a.get('d') == d and g.credit >= 1:
+                    g.credit -= 1; g.energie = max(0, g.energie - 1)
+                voted.add(g.id)
+            for g in gs:                                   # un robot qui n'a pas pu suivre lâche prise
+                if abs(g.x - c['x']) + abs(g.y - c['y']) != 1:
+                    c['grab'].discard(g.id); g.porte = None
+        order = bots[:]; s.rng.shuffle(order)
+        for b in order:
+            a = b.act or {}
+            if b.porte is not None or b.id in voted: continue
+            if a.get('a') == 'avancer' and a.get('d') in DIRS and b.credit >= 1:
+                dx, dy = DIRS[a['d']]; nx, ny = b.x + dx, b.y + dy
+                if s.free_cell(nx, ny) and not s.occupied(nx, ny):
+                    b.x, b.y = nx, ny; b.credit -= 1; b.energie = max(0, b.energie - 1)
+        for b in bots:                                  # balises : on active celle sous ses pieds
+            if (b.act or {}).get('a') == 'activer':
+                for q in s.bal.values():
+                    if q['eq'] is None and q['x'] == b.x and q['y'] == b.y:
+                        q['eq'] = b.eq; s.scores[b.eq] += PTS_BALISE; b.q['bal'] += 1; s.evts.append(['pts', b.eq, q['x'], q['y'], PTS_BALISE]); break
+        for q in s.rav.values():                        # ravitaillements : on se recharge dessus
+            if q['res'] <= 0: continue
+            for b in bots:
+                if b.x == q['x'] and b.y == q['y'] and b.energie < b.emax and q['res'] > 0:
+                    g = min(10, q['res'], b.emax - b.energie); b.energie += g; q['res'] -= g
+        for c in list(s.crates.values()):               # livraison + recharge
+            if c['liv'] or c['eq'] is None: continue
+            if s.in_base(c['eq'], c['x'], c['y']):
+                c['liv'] = True; s.scores[c['eq']] += c['pts']; ng = len(c['grab'])
+                s.bilan[c['eq']]['coop' if ng > 1 else 'solo'] += 1; s.evts.append(['pts', c['eq'], c['x'], c['y'], c['pts']])
+                for i in list(c['grab']):
+                    g = s.byid.get(i)
+                    if g:
+                        g.porte = None; g.livre += c['pts'] / max(1, ng)
+                        if ng > 1: g.q['coop'] += 1
+                c['grab'] = set()
+                for b in bots: b.cmem.pop(c['id'], None)
+                for q in s.bk.values(): q['cmem'].pop(c['id'], None)
+        for b in bots:
+            if s.in_base(b.eq, b.x, b.y): b.energie = min(b.emax, b.energie + 6)
+        live = [c for c in s.crates.values() if not c['liv']]
+        for b in bots:                                  # vision (la mémoire est mise en commun par réseau radio dans observations)
+            r2 = b.vision ** 2; v = b.vision; fr = b.fresh = set()
+            for dx in range(-v, v + 1):
+                x = b.x + dx
+                if not 0 <= x < W: continue
+                for dy in range(-v, v + 1):
+                    y = b.y + dy
+                    if 0 <= y < H and dx * dx + dy * dy <= r2: fr.add((x, y))
+            for c in live:
+                if d2(b.x, b.y, c['x'], c['y']) <= r2:
+                    b.cmem[c['id']] = (c['x'], c['y'], c['w'], s.tick, bool(c['grab']), c['k'])
+            u = s.vueq[b.eq]; n0 = len(u); u |= fr
+            if len(u) != n0: b.q['decouv'] += len(u) - n0; s.vuv[b.eq] += 1
+        if (all(c['liv'] for c in s.crates.values()) and all(q['eq'] for q in s.bal.values()) and not (s.ant and s.two)) or s.tick >= s.total_ticks:
+            s.finish()
+
+    def bot(s, i): return s.byid.get(i)
+    def release(s, b):
+        c = s.crates.get(b.porte)
+        if c: c['grab'].discard(b.id)
+        b.porte = None
+
+    def finish(s):
+        s.over = True
+        left = s.total_ticks - s.tick
+        A, B = s.scores['A'], s.scores['B']
+        if s.two:
+            win = 'A' if A > B else 'B' if B > A else None
+            s.result = {'mode': 2, 'A': A, 'B': B, 'gagnant': win, 'total': s.total_w}
+        else:
+            ok = A >= s.total_w
+            s.result = {'mode': 1, 'A': A, 'total': s.total_w, 'reussi': ok, 'reste': max(0, left) // TPS}
+        s.result['bilan'] = s.rapport()
+
+    def rapport(s):
+        """Bilan de coopération : chiffres par équipe et robots remarquables."""
+        out = {}
+        for eq in ('A', 'B') if s.two else ('A',):
+            g = [b for b in s.bots if b.eq == eq]
+            if not g: continue
+            B = dict(s.bilan[eq]); n = max(1, B.pop('lien')); B['relie'] = round(100 * B['relie'] / n); B['iles'] = round(B['iles'] / max(1, s.tick), 1)
+            B['robots'] = len(g); B['liaison'] = s.pt_liaison[eq]; B['carte'] = round(100 * len(s.vueq[eq]) / (s.W * s.H))
+            pr = []
+            def prix(titre, ic, val, unite):
+                b = max(g, key=val); v = val(b)
+                if v > 0: pr.append([ic, titre, b.nom, round(v), unite])
+            prix('Meilleur relais', '📡', lambda b: b.q['relais'], 'messages relayés')
+            prix('Meilleur éclaireur', '🔭', lambda b: b.q['decouv'], 'cases découvertes')
+            prix('Meilleur porteur', '📦', lambda b: b.livre, 'points rapportés')
+            prix("Esprit d'équipe", '🤝', lambda b: b.q['coop'], 'transports à plusieurs')
+            prix('Gardien de liaison', '🛰', lambda b: b.q['ant'], 'points de liaison')
+            B['prix'] = pr; out[eq] = B
+        return out
+
+    # ───── observations ─────
+    def observations(s):
+        comp, pairs = s.links(); s.comp = comp
+        W, H = s.W, s.H
+        groups = {}
+        for b in s.bots:
+            if b.conn: groups.setdefault(comp[b.id], []).append(b)
+        base_de = {comp[BID[q]]: q for q in (('A', 'B') if s.two else ('A',))}
+        info = {}
+        for k, g in groups.items():
+            eq = g[0].eq; bk = s.bk[eq] if base_de.get(k) == eq else None
+            # carte : tout ce que savait chacun + ce qu'on voit maintenant. On n'oublie plus en sortant du réseau : un robot rapporte ce qu'il a appris.
+            dist = {id(b.known): b.known for b in g}
+            if bk: dist[id(bk['known'])] = bk['known']
+            gros = max(dist.values(), key=len); fr = set().union(*[b.fresh for b in g])
+            if len(dist) > 1 or not fr <= gros:
+                ms = gros.union(*dist.values(), fr)
+                gain = len(gros.union(*dist.values())) - len(gros)
+                if len(dist) > 1 and gain >= 12 and s.tick > 8:                    # deux réseaux se rejoignent : leurs cartes fusionnent
+                    s.bilan[eq]['fusions'] += 1
+                    for a, c in pairs:
+                        if comp[a] != k: continue
+                        ka = s.byid[a].known if a > 0 else s.bk[eq]['known']; kc = s.byid[c].known if c > 0 else s.bk[eq]['known']
+                        if ka is not kc: s.evts.append(['fusion', eq, a, c, gain]); break
+            else: ms = gros
+            mc = {}
+            for cm in [b.cmem for b in g] + ([bk['cmem']] if bk else []):
+                for cid, v in cm.items():
+                    if cid not in mc or v[3] > mc[cid][3]: mc[cid] = v
+            for cid, v in list(mc.items()):                                       # la caisse n'est plus là où on l'avait vue
+                if v[3] < s.tick and (v[0], v[1]) in fr: del mc[cid]
+            for b in g: b.known = ms; b.cmem = dict(mc)
+            if bk: bk['known'] = ms; bk['cmem'] = dict(mc)
+            B = s.bilan[eq]; B['lien'] += len(g); B['iles'] += 1
+            relie = bk is not None
+            if relie: B['relie'] += len(g)
+            info[k] = {'ms': ms, 'mc': mc, 'g': g, 'key': (eq, min(b.id for b in g)), 'murs': ms & s.walls, 'relie': relie,
+                       'cai': [{'id': cid, 'x': v[0], 'y': v[1], 'poids': v[2], 'age': s.tick - v[3], 'prise': v[4], 'type': v[5]} for cid, v in mc.items()],
+                       'bal': [{'x': q['x'], 'y': q['y'], 'eq': q['eq'] or ''} for q in s.bal.values() if (q['x'], q['y']) in ms],
+                       'rav': [{'x': q['x'], 'y': q['y'], 'res': q['res']} for q in s.rav.values() if (q['x'], q['y']) in ms and q['res'] > 0],
+                       'ant': [{'x': q['x'], 'y': q['y'], 'eq': q['eq']} for q in s.ant],
+                       'res': [{'nom': q.nom, 'x': q.x, 'y': q.y, 'energie': q.energie, 'porte': q.porte, 'force': q.force, 'radio': round(s.portee(q), 1), 'k': q.k} for q in g]}
+        if s.ant and not s.over:                                                   # liaisons : une chaîne de robots relie l'antenne à la base
+            for q in s.ant:
+                nb = {}; ok = {}                                                   # il faut être relié à SA base ; si les deux équipes y sont, la plus nombreuse l'emporte
+                for b in s.bots:
+                    d = max(abs(b.x - q['x']), abs(b.y - q['y']))
+                    if b.conn and d <= 2 and s.rk > 0 and base_de.get(comp[b.id]) == b.eq:
+                        nb[b.eq] = nb.get(b.eq, 0) + 1
+                        if d <= 1: ok[b.eq] = b
+                if len(ok) == 2 and nb['A'] != nb['B']: del ok['A' if nb['A'] < nb['B'] else 'B']
+                q['eq'] = next(iter(ok)) if len(ok) == 1 else ('=' if ok else '')
+                if len(ok) == 1 and s.tick % T_LIAISON == 0 and s.tick:
+                    e = q['eq']; s.scores[e] += 1; s.pt_liaison[e] += 1; ok[e].q['ant'] += 1; s.evts.append(['pts', e, q['x'], q['y'], 1])
+        for b in s.bots: b.inbox = []
+        s.propage()
+        obs = {}
+        for b in s.bots:
+            if not b.conn: continue
+            k = comp[b.id]; I = info[k]
+            x0, y0, w, h = s.bases[b.eq]
+            vis_r = []
+            r2 = b.vision ** 2
+            for o in s.bots:
+                if o is not b and (b.x - o.x) ** 2 + (b.y - o.y) ** 2 <= r2:
+                    vis_r.append({'nom': o.nom, 'x': o.x, 'y': o.y, 'ami': o.eq == b.eq})
+            moi = {'x': b.x, 'y': b.y, 'energie': b.energie, 'emax': b.emax, 'porte': b.porte,
+                   'eq': b.eq, 'vision': b.vision, 'radio': round(s.portee(b), 1), 'force': b.force,
+                   'vitesse': b.st['vitesse'], 'credit': round(b.credit, 2)}
+            ph = s.phe[b.eq]; tr = []
+            if ph:
+                for dx in range(-2, 3):
+                    for dy in range(-2, 3):
+                        v = ph.get((b.x + dx, b.y + dy))
+                        if v and abs(dx) + abs(dy) <= 2: tr.append([b.x + dx, b.y + dy, v])
+            o = {'t': 'tour', 'n': s.tick, 'restant': s.total_ticks - s.tick, 'W': W, 'H': H, 'moi': moi,
+                 'base': {'x0': x0, 'y0': y0, 'w': w, 'h': h},
+                 'caisses': I['cai'], 'balises': I['bal'], 'ravits': I['rav'], 'antennes': I['ant'], 'traces': tr,
+                 'voisins': sum(1 for v in s.adj[b.id] if v > 0), 'relie': I['relie'], 'rbase': s.br * min(1, s.rk),
+                 'robots': vis_r, 'scores': dict(s.scores),
+                 'messages': [{'de': m['nom'], 'txt': m['txt'], 'x': m['x'], 'y': m['y']} for m in b.inbox]}
+            if b.agent:                                    # robots « agents » : on partage les structures (rapide)
+                o['vu'] = I['ms']; o['murs'] = I['murs']; o['reseau'] = I['res']; o['nav'] = (s.nav, I['key'])
+            else:
+                ms = I['ms']
+                o['vu'] = ''.join('1' if (x, y) in ms else '0' for y in range(H) for x in range(W))
+                o['murs'] = [[x, y] for (x, y) in I['murs']]
+                o['reseau'] = [q for q in I['res'] if q['nom'] != b.nom]
+            obs[b.id] = o
+        return obs, pairs, comp
+
+    def liens_utiles(s, pairs):
+        """Liens à dessiner : tous s'ils sont peu nombreux, sinon l'ossature du réseau (chaque robot garde ses voisins les plus proches, sans couper le réseau)."""
+        pos = {b.id: (b.x, b.y) for b in s.bots}
+        for q in ('A', 'B'): x0, y0, w, h = s.bases[q]; pos[BID[q]] = (x0 + w // 2, y0 + h // 2)
+        L = sorted((d2(*pos[a], *pos[b]), a, b) for a, b in pairs)
+        if len(L) <= 45: return [[a, b] for _, a, b in L]
+        par = {}; nb = {}
+        def f(u):
+            while par.get(u, u) != u: u = par[u]
+            return u
+        out = []
+        for _, a, b in L:
+            ra, rb = f(a), f(b)
+            if ra != rb: par[ra] = rb
+            elif nb.get(a, 0) >= 2 or nb.get(b, 0) >= 2: continue
+            nb[a] = nb.get(a, 0) + 1; nb[b] = nb.get(b, 0) + 1; out.append([a, b])
+        return out
+
+    def snapshot(s, pairs, complet=False):
+        """État à dessiner. Les cartes explorées ne partent que si elles ont changé ; messages, sauts et événements s'accumulent entre deux envois."""
+        W, H = s.W, s.H
+        o = {
+            't': 'etat', 'n': s.tick, 'tot': s.total_ticks,
+            'rob': [[b.id, b.nom, b.eq, b.x, b.y, b.energie, b.emax, b.porte if b.porte is not None else -1, 1 if b.conn else 0, b.last, b.note, b.joueur,
+                     s.comp.get(b.id, 0), round(s.portee(b), 1), b.k, getattr(b.pg, 'mode', '') if b.pg else ''] for b in s.bots],
+            'cai': [[c['id'], c['x'], c['y'], c['w'], c['eq'] or '', sorted(c['grab']), c['k']] for c in s.crates.values() if not c['liv']],
+            'bal': [[q['x'], q['y'], q['eq'] or ''] for q in s.bal.values()],
+            'rav': [[q['x'], q['y'], q['res']] for q in s.rav.values()],
+            'ant': [[q['x'], q['y'], q['eq']] for q in s.ant],
+            'sc': dict(s.scores), 'total': s.total_w, 'cb': {q: s.comp.get(BID[q], 0) for q in ('A', 'B')},
+            'liens': s.liens_utiles(pairs),
+            'msg': s.nouv, 'mj': list(s.maj_mail.values()), 'sauts': s.sauts, 'ev': s.evts,
+            'dr': [[k[0], k[1], v[0], v[1], v[2]] for k, v in s.drapeaux.items() if s.tick - v[3] < 160],
+            'bi': {q: [s.bilan[q]['msg'], s.bilan[q]['relais'], s.bilan[q]['fusions']] for q in (('A', 'B') if s.two else ('A',))},
+        }
+        for q in ('A', 'B') if s.two else ('A',):
+            if complet or s.vue_env[q] != s.vuv[q]:
+                u = s.vueq[q]; o['vu' + q] = ''.join('1' if (x, y) in u else '0' for y in range(H) for x in range(W))
+                if not complet: s.vue_env[q] = s.vuv[q]
+        if complet or s.tick % 4 == 0: o['phe'] = [[c[0], c[1], v, q] for q in 'AB' for c, v in s.phe[q].items()][:1500]
+        if not complet: s.nouv = []; s.maj_mail = {}; s.sauts = []; s.evts = []
+        return o
+
+    def carte(s):
+        return {'t': 'carte', 'W': s.W, 'H': s.H, 'murs': sorted([list(c) for c in s.walls]),
+                'bases': {k: list(v) for k, v in s.bases.items() if k == 'A' or s.two},
+                'cfg': s.cfg, 'total': s.total_w, 'zones': s.zones, 'br': s.br * min(1, s.rk), 'essai': s.essai,
+                'bots': [{'id': b.id, 'nom': b.nom, 'eq': b.eq, 'st': b.st, 'j': b.joueur} for b in s.bots]}
+
+
+
+# ═════════════════════════ État du serveur ═════════════════════════
+class Server:
+    def __init__(s):
+        s.phase = 'salon'                      # salon | jeu | fin
+        s.cfg = {'duree': 120, 'diff': 'moyen', 'equipes': 2, 'carte': 'hasard', 'taille': 'petit', 'mode': 'normal', 'defis': [],
+                 'radio': 'normale', 'manches': 1, 'format': 'match', 'vit': 1, 'pilote': True, 'noms': {'A': 'KORRIGANS', 'B': 'GOÉLANDS'}}
+        s.serie = None                         # manches : {'n','max','A','B','hist'}
+        s.tour = None                          # tournoi des capitaines : {'ms': [[a, b, sa, sb]], 'i': n}
+        s.noms = dict(s.cfg['noms'])           # noms affichés pour le match en cours
+        s.proprio = {}                         # nom -> (clé du navigateur, connexion) : personne ne prend le robot d'un autre
+        s.essais = {}                          # clé -> terrain d'essai privé d'un élève
+        s.dette = 0.0
+        s.bots = []; s.next_id = 1
+        s.joueurs = {}                         # mode expert : nom -> {'nom','eq','roles':[{'nom','st','prog','n'}]}
+        s.viewers = []
+        s.game = None; s.result = None
+S = Server()
+IPS = []
+
+def lobby_msg():
+    return {'t': 'salon', 'phase': S.phase, 'cfg': S.cfg, 'max': MAXBOTS, 'port': PORT, 'rport': RPORT,
+            'adr': IPS, 'resultat': S.result, 'rpj': ROB_JOUEUR, 'maxeq': MAX_EQUIPE, 'serie': S.serie, 'tour': tour_msg(), 'noms': S.noms,
+            'robots': [{'id': b.id, 'nom': b.nom, 'eq': b.eq, 'st': b.st, 'conn': b.conn, 'py': b.agent is None} for b in S.bots],
+            'joueurs': [{'nom': j['nom'], 'eq': j['eq'], 'total': sum(r['n'] for r in j['roles']),
+                         'roles': [{'nom': r['nom'], 'st': r['st'], 'n': r['n']} for r in j['roles']]} for j in S.joueurs.values()]}
+
+def vbroadcast(obj):
+    t = json.dumps(obj, separators=(',', ':'))
+    for v in list(S.viewers):
+        if not v.alive: S.viewers.remove(v)
+        elif not v.essai: v.send_text(t, droppable=True)
+def vsnap(g, pairs):
+    """Envoie l'état du match. Un écran trop lent saute des images : il reçoit alors un état complet dès qu'il a rattrapé son retard."""
+    t = json.dumps(g.snapshot(pairs), separators=(',', ':')); plein = None
+    for v in list(S.viewers):
+        if not v.alive: S.viewers.remove(v); continue
+        if v.essai: continue
+        try: gros = v.writer.transport.get_write_buffer_size() > 150000
+        except Exception: gros = False
+        if gros: v.retard = True; continue
+        if getattr(v, 'retard', True):
+            if plein is None: plein = json.dumps(g.snapshot(pairs, True), separators=(',', ':'))
+            v.retard = False; v.send_text(plein)
+        else: v.send_text(t)
+
+def bsend(b, obj):
+    if not b.conn or b.agent: return
+    try:
+        b.writer.write((json.dumps(obj, separators=(',', ':')) + '\n').encode('utf-8'))
+    except Exception:
+        b.conn = False
+
+MAXAGENTS = int(os.environ.get('ESSAIM_MAXROB', '130'))        # mode expert : nombre maximum de robots en jeu
+ROB_JOUEUR = int(os.environ.get('ESSAIM_ROBOTS_JOUEUR', '10'))   # mode expert : robots par élève
+MAX_EQUIPE = 6                                                   # mode expert : élèves par équipe
+
+# ───────────── tournoi des capitaines (chacun son essaim, en duels) ─────────────
+def calendrier(noms, tours):
+    """Méthode du cercle : à chaque tour, chacun joue au plus une fois."""
+    l = list(noms)
+    if len(l) % 2: l.append(None)
+    n = len(l); out = []
+    for t in range(min(n - 1, tours)):
+        for i in range(n // 2):
+            a, b = l[i], l[n - 1 - i]
+            if a and b: out.append([a, b, None, None] if (t + i) % 2 == 0 else [b, a, None, None])
+        l = [l[0]] + [l[-1]] + l[1:-1]
+    return out
+def classement():
+    T = {}
+    for a, b, x, y in S.tour['ms']:
+        for q in (a, b): T.setdefault(q, [0, 0, 0, 0, 0])            # points, joués, gagnés, pour, contre
+        if x is None: continue
+        for q, u, v in ((a, x, y), (b, y, x)):
+            t = T[q]; t[1] += 1; t[3] += u; t[4] += v; t[2] += u > v; t[0] += 3 if u > v else 1 if u == v else 0
+    return sorted(([n] + t for n, t in T.items()), key=lambda t: (-t[1], -(t[4] - t[5]), -t[4], t[0]))
+def tour_msg():
+    if not S.tour: return None
+    return {'ms': S.tour['ms'], 'i': S.tour['i'], 'cl': classement(), 'fini': S.tour['i'] >= len(S.tour['ms'])}
+
+def start_game():
+    expert = S.cfg.get('mode') == 'expert'
+    noms = dict(S.cfg['noms']); joueurs = None
+    if expert:
+        if not S.joueurs: return "Aucun capitaine : les élèves doivent d'abord envoyer leur essaim."
+        if S.cfg['format'] == 'tournoi':
+            if len(S.joueurs) < 2: return 'Il faut au moins 2 capitaines pour un tournoi.'
+            if S.tour and S.tour['i'] >= len(S.tour['ms']): return 'Le tournoi est terminé : clique sur « Nouveau tournoi ».'
+            if not S.tour: S.tour = {'ms': calendrier(list(S.joueurs), 3 if len(S.joueurs) > 5 else 9), 'i': 0}
+            while S.tour['i'] < len(S.tour['ms']):                    # un capitaine est parti ? il perd par forfait
+                a, b, x, y = S.tour['ms'][S.tour['i']]
+                if a in S.joueurs and b in S.joueurs: break
+                S.tour['ms'][S.tour['i']][2:] = [1 if a in S.joueurs else 0, 1 if b in S.joueurs else 0]; S.tour['i'] += 1
+            else: return 'Le tournoi est terminé.'
+            joueurs = [S.joueurs[a], S.joueurs[b]]; joueurs[0]['eq'] = 'A'; joueurs[1]['eq'] = 'B'
+        elif S.cfg['equipes'] == 1:
+            for j in S.joueurs.values(): j['eq'] = 'A'
+        else:
+            if len(S.joueurs) < 2: return 'Il faut au moins 2 capitaines pour un match équipe contre équipe (ou ajoute un essaim de démo).'
+            if {j['eq'] for j in S.joueurs.values()} != {'A', 'B'}:
+                for i, j in enumerate(S.joueurs.values()): j['eq'] = 'A' if i % 2 == 0 else 'B'
+        joueurs = joueurs or list(S.joueurs.values())
+        for q in 'AB':                                                # un seul capitaine dans l'équipe : elle porte son nom
+            l = [j['nom'] for j in joueurs if j['eq'] == q]
+            if len(l) == 1 and len(joueurs) > 1: noms[q] = l[0]
+        bots = build_agents(joueurs)
+        if S.cfg['radio'] == 'silence' and len(bots) > 60: return 'Radio coupée : 60 robots au maximum (chacun doit tout calculer seul).'
+        if len(bots) > MAXAGENTS: return f'Trop de robots ({len(bots)}) : {MAXAGENTS} au maximum (variable ESSAIM_MAXROB).'
+    else:
+        bots = [b for b in S.bots if b.conn]
+        if not bots: return 'Aucun robot dans le salon.'
+        S.bots = bots
+        if S.cfg['equipes'] == 1:
+            for b in bots: b.eq = 'A'
+        else:
+            if len(bots) < 2: return 'Il faut au moins 2 robots pour un match équipe contre équipe (ou ajoute des robots de démo).'
+            if not any(b.eq == 'A' for b in bots) or not any(b.eq == 'B' for b in bots):
+                for i, b in enumerate(bots): b.eq = 'A' if i % 2 == 0 else 'B'
+        for b in bots: b.reset(); neuf_agent(b)
+    cfg = dict(S.cfg)
+    if S.cfg['format'] == 'tournoi' and expert: cfg['equipes'] = 2
+    if cfg['taille'] == 'petit' and len(bots) > 40: cfg['taille'] = 'moyen'      # plateau trop petit pour autant de robots
+    if cfg['radio'] == 'silence': cfg['defis'] = [d for d in cfg['defis'] if d not in ('liaison', 'jam')]     # sans radio, ces défis n'ont pas de sens
+    if cfg['equipes'] == 2 and cfg['manches'] > 1 and not (expert and cfg['format'] == 'tournoi'):
+        if not S.serie or S.serie.get('fini'): S.serie = {'max': cfg['manches'], 'A': 0, 'B': 0, 'hist': [], 'fini': False}
+    else: S.serie = None
+    S.noms = noms; cfg['noms'] = noms
+    S.game = Game(cfg, bots)
+    S.phase = 'jeu'; S.result = None
+    for v in S.viewers: v.retard = True
+    g = S.game
+    print(f'[{now()}] match lancé : {len(bots)} robots, {cfg}')
+    vbroadcast(g.carte())
+    for b in bots:
+        bsend(b, {'t': 'debut', 'W': g.W, 'H': g.H, 'equipe': b.eq, 'duree': g.total_ticks,
+                  'base': dict(zip(('x0', 'y0', 'w', 'h'), g.bases[b.eq]))})
+    return None
+
+def fin_match(g):
+    """Le match est fini : manche suivante ? classement du tournoi ?"""
+    S.phase = 'fin'; S.result = R = g.result
+    if S.cfg.get('mode') == 'expert' and S.cfg['format'] == 'tournoi' and S.tour and S.tour['i'] < len(S.tour['ms']):
+        S.tour['ms'][S.tour['i']][2:] = [R['A'], R['B']]; S.tour['i'] += 1
+    elif S.serie and R['mode'] == 2:
+        z = S.serie; z['hist'].append([R['A'], R['B']])
+        if R['gagnant']: z[R['gagnant']] += 1
+        z['fini'] = max(z['A'], z['B']) > z['max'] // 2 or len(z['hist']) >= z['max']
+
+def stop_game():
+    S.phase = 'salon'; S.game = None; S.serie = None
+    for b in S.bots: bsend(b, {'t': 'fin', 'resultat': None})
+    vbroadcast(lobby_msg())
+
+async def game_loop():
+    while True:
+        t0 = time.time(); vit = 1
+        if S.phase == 'jeu' and S.game:
+            g = S.game; vit = g.cfg.get('vit', 1)
+            if any(b.agent is None for b in g.bots): vit = 1                # des programmes Python jouent par le réseau : vitesse normale
+            try:
+                g.step()
+                obs, pairs, comp = g.observations()
+                n = 0
+                for b in g.bots:
+                    if b.id not in obs: continue
+                    if b.agent: decide_agent(b, obs[b.id]); n += 1
+                    else: bsend(b, obs[b.id])
+                    if n and n % 25 == 0: await asyncio.sleep(0)        # laisse respirer les écrans
+                if S.game is not g: continue                            # arrêté par le prof pendant ce temps
+                if vit == 1 or g.tick % 2 == 0 or g.over: vsnap(g, pairs)
+                if g.over:
+                    fin_match(g)
+                    print(f"[{now()}] match terminé : A {g.scores['A']} — B {g.scores['B']}")
+                    for b in g.bots: bsend(b, {'t': 'fin', 'resultat': {k: v for k, v in g.result.items() if k != 'bilan'}})
+                    vbroadcast(lobby_msg())
+            except Exception as e:
+                import traceback; traceback.print_exc()
+                S.phase = 'salon'; S.game = None; vbroadcast(lobby_msg())
+        dt = time.time() - t0
+        S.dette = .8 * S.dette + .2 * dt / (TICK / vit)
+        await asyncio.sleep(max(0.002, TICK / vit - dt))
+
+# ═════════════════════════ Terrains d'essai : chaque élève teste son programme chez lui, sans attendre un match ═════════════════════════
+MAX_ESSAIS = 40
+def lance_essai(peer, m):
+    def err(txt): send(peer, {'t': 'err', 'm': txt})
+    cle = str(m.get('cle', ''))[:40]
+    if len(cle) < 8: return err('Recharge la page (F5) puis réessaie.')
+    if cle not in S.essais and len(S.essais) >= MAX_ESSAIS: return err("Tous les terrains d'essai sont occupés : réessaie dans un instant.")
+    try: nom, roles, total = lire_roles(m, 1 if m.get('mode') != 'expert' else ROB_JOUEUR)
+    except ValueError as e: return err(str(e))
+    o = m.get('opt') if isinstance(m.get('opt'), dict) else {}
+    adv = bool(o.get('adv')); J = [{'nom': nom, 'eq': 'A', 'roles': roles}]
+    try: nc = max(0, min(5, int(o.get('copains', 0))))
+    except Exception: nc = 0
+    def demo(n):
+        R = roles_demo(); q = []
+        for i in range(n): q.append(R[i % 3]['nom'])
+        return [dict(x, n=q.count(x['nom'])) for x in R if x['nom'] in q]
+    if m.get('mode') != 'expert' and nc: J.append({'nom': 'Copain', 'eq': 'A', 'roles': demo(nc)})
+    if adv: J.append({'nom': 'Rival', 'eq': 'B', 'roles': demo(total + (nc if m.get('mode') != 'expert' else 0))})
+    defis = [d for d in (o.get('defis') or []) if d in DEFIS]; radio = o.get('radio') if o.get('radio') in RADIOS else 'normale'
+    if radio == 'silence': defis = [d for d in defis if d not in ('liaison', 'jam')]
+    cfg = {'duree': 180, 'diff': 'facile', 'equipes': 2 if adv else 1, 'carte': o.get('carte') if o.get('carte') in CARTES else 'plaine', 'taille': 'petit',
+           'mode': 'expert' if m.get('mode') == 'expert' else 'normal', 'defis': defis, 'radio': radio, 'vit': 1, 'pilote': True, 'manches': 1, 'format': 'match', 'noms': {'A': 'MON ÉQUIPE', 'B': 'RIVAUX'}}
+    bots = build_agents(J)
+    if m.get('mode') != 'expert': bots[0].nom = nom
+    g = Game(cfg, bots); g.essai = True
+    S.essais[cle] = {'g': g, 't': time.time(), 'nom': nom, 'n': 0}
+    send(peer, {'t': 'essai_ok', 'robots': total})
+    for v in S.viewers:
+        if v.essai == cle: v.retard = True; send(v, g.carte())
+
+async def essais_loop():
+    while True:
+        t0 = time.time()
+        for cle, e in list(S.essais.items()):
+            vus = [v for v in S.viewers if v.alive and v.essai == cle]
+            if vus: e['t'] = time.time()
+            elif time.time() - e['t'] > 8: S.essais.pop(cle, None); continue        # page fermée : on libère le terrain
+            else: continue
+            g = e['g']
+            if g.over: continue
+            try:
+                g.step(); obs, pairs, comp = g.observations()
+                for b in g.bots: decide_agent(b, obs[b.id])
+                t = json.dumps(g.snapshot(pairs), separators=(',', ':'))
+                for v in vus:
+                    if getattr(v, 'retard', True): v.retard = False; send(v, g.snapshot(pairs, True))
+                    else: v.send_text(t, droppable=True)
+                if g.over:
+                    for v in vus: send(v, {'t': 'essai_fin', 'resultat': g.result})
+            except Exception:
+                import traceback; traceback.print_exc(); S.essais.pop(cle, None)
+            await asyncio.sleep(0)
+        base = TICK if S.dette < .6 else TICK * 2                    # le match de la classe passe avant les essais
+        await asyncio.sleep(max(0.01, base - (time.time() - t0)))
+
+# ═════════════════════════ Robots de démonstration (intégrés au serveur) ═════════════════════════
+DEMO = {'mods': None, 'n': 0}
+def load_demo():
+    if DEMO['mods']: return DEMO['mods']
+    es = types.ModuleType('essaim'); sys.modules['essaim'] = es
+    exec(compile(FILES['essaim.py'].decode('utf-8'), 'essaim.py', 'exec'), es.__dict__)
+    rd = types.ModuleType('robots_demo')
+    exec(compile(FILES['robots_demo.py'].decode('utf-8'), 'robots_demo.py', 'exec'), rd.__dict__)
+    DEMO['mods'] = (es, rd)
+    return DEMO['mods']
+
+def add_demo(n):
+    es, rd = load_demo(); bl = load_blocs()
+    for _ in range(min(n, MAXBOTS - len([b for b in S.bots if b.conn]))):
+        i = DEMO['n']; DEMO['n'] += 1
+        P = rd.PROFILS[i % len(rd.PROFILS)]; nom = P[0]; k = 2
+        while any(b.nom == nom for b in S.bots): nom = f'{P[0]}{k}'; k += 1
+        na = sum(b.eq == 'A' for b in S.bots); nb = len(S.bots) - na
+        b = Bot(S.next_id, nom, 'A' if S.cfg['equipes'] == 1 or na <= nb else 'B', dict(zip(STATS, P[1:])), None); S.next_id += 1
+        b.pg = bl.Programme(bl.exemple('eclaireur' if P[1] >= 4 else 'relais' if P[5] >= 3 else 'costaud')); b.blocs = True; b.demo = True
+        neuf_agent(b); S.bots.append(b)
+    vbroadcast(lobby_msg())
+
+# ═════════════════════════ Robots « agents » (mode expert : jouent dans le serveur, sans réseau) ═════════════════════════
+def agent_class():
+    if DEMO.get('AR'): return DEMO['AR']
+    es = load_demo()[0]
+    class AR(es.Robot):
+        def _maj(self, m):
+            mo = m['moi']
+            self.tour = m['n']; self.restant = m['restant']; self.largeur = m['W']; self.hauteur = m['H']
+            self.x, self.y = mo['x'], mo['y']; self.energie = mo['energie']; self.energie_max = mo['emax']
+            self.porte = mo['porte'] is not None; self.porte_id = mo['porte']
+            self.vision, self.radio, self.force, self.vitesse = mo['vision'], mo['radio'], mo['force'], mo['vitesse']
+            b = m['base']; self.base = (b['x0'], b['y0'], b['w'], b['h'])
+            self.caisses = m['caisses']; self.murs = m['murs']; self.vu = m['vu']; self._res = m['reseau']
+            self.balises = m['balises']; self.ravits = m['ravits']
+            self.robots_visibles = m['robots']; self._radio(m)
+            sc = m['scores']; eq = mo['eq']
+            self.score = sc.get(eq, 0); self.score_adverse = sc.get('B' if eq == 'A' else 'A', 0)
+            self._nav = m['nav']
+        @property
+        def coequipiers(self): return [q for q in getattr(self, '_res', ()) if q['nom'] != self.nom]
+        @coequipiers.setter
+        def coequipiers(self, v): pass
+        def chemin(self, x0, y0, x1, y1):
+            nav, key = self._nav; d = nav.champ(key, (x1, y1), self.largeur, self.hauteur, self.murs, self.tour); c = (x0, y0); out = []
+            if c not in d: return []
+            while c != (x1, y1):
+                c = min(((c[0] + dx, c[1] + dy) for dx, dy in D4), key=lambda n: d.get(n, 1 << 30)); out.append(c)
+            return out
+        def _pas(self, d, x, y, avoid=(), fixe=False, egal=False):
+            bd = d.get((x, y), 1 << 30); best = None
+            noms = "NSEO" if fixe else self._ordre.sample("NSEO", 4)
+            for nom in noms:
+                dx, dy = es._DIRS[nom]; c = (x + dx, y + dy); v = d.get(c)
+                if v is not None and (v < bd or (egal and v == bd and best is None)) and c not in avoid:
+                    if v < bd: bd = v
+                    best = nom
+            return best
+        def pas_vers(self, x, y, eviter_robots=True):
+            if (self.x, self.y) == (x, y): return None
+            nav, key = self._nav
+            d = nav.champ(key, (x, y), self.largeur, self.hauteur, self.murs, self.tour)
+            avoid = {(c['x'], c['y']) for c in self.caisses if c['age'] < 3}
+            if eviter_robots: avoid |= {(o['x'], o['y']) for o in self.robots_visibles}
+            avoid.discard((x, y))
+            return self._pas(d, self.x, self.y, avoid)
+        def pas_depuis(self, x0, y0, x1, y1):
+            if (x0, y0) == (x1, y1): return None
+            nav, key = self._nav
+            d = nav.champ(key, (x1, y1), self.largeur, self.hauteur, self.murs, self.tour)
+            avoid = {(c['x'], c['y']) for c in self.caisses if c['age'] < 3 and (c['x'], c['y']) != (x0, y0)}
+            return self._pas(d, x0, y0, avoid, True) or (self._pas(d, x0, y0, avoid, True, True) if avoid else None)
+        def explorer(self):
+            nav, key = self._nav
+            fr = nav.frontiere(key, self.vu, self.largeur, self.hauteur, self.murs, self.tour)
+            avoid = {(o['x'], o['y']) for o in self.robots_visibles}
+            d = self._pas(fr, self.x, self.y, avoid)
+            self.avancer(d or self._ordre.choice("NSEO"))
+    DEMO['AR'] = AR
+    return AR
+
+def decide_agent(b, o):
+    r = b.agent
+    r._raz()
+    try:
+        r._maj(o); b.pg(r)
+    except Exception as e:
+        r._a = None
+        if not DEMO.get('err'): DEMO['err'] = 1; import traceback; traceback.print_exc()
+    a = r._sortie()
+    b.pending = a
+
+def neuf_agent(b):
+    """Robot en blocs : il joue dans le serveur (plus de connexion réseau ni de fil d'exécution par robot). Mémoire remise à zéro à chaque match."""
+    if b.pg is None: return
+    b.agent = agent_class()(b.nom, equipe=b.eq, serveur='-', **b.st); b.pg.raz()
+
+def build_agents(joueurs):
+    bl = load_blocs(); AR = agent_class(); bots = []
+    for j in joueurs:
+        k = 0
+        for ri, ro in enumerate(j['roles']):
+            for _ in range(ro['n']):
+                k += 1; nom = f"{j['nom']} {k}"
+                b = Bot(S.next_id, nom, j['eq'], ro['st'], None); S.next_id += 1
+                b.agent = AR(nom, equipe=j['eq'], serveur='-', **ro['st']); b.pg = bl.Programme(ro['prog'])
+                b.joueur = j['nom']; b.role = ri
+                bots.append(b)
+    return bots
+
+# ═════════════════════════ Robots en BLOCS (programmés depuis la page /eleve, joués par le serveur) ═════════════════════════
+BL = {'mod': None}
+def load_blocs():
+    if BL['mod']: return BL['mod']
+    load_demo()                                    # charge aussi la bibliothèque essaim
+    bl = types.ModuleType('blocs')
+    exec(compile(FILES['blocs.py'].decode('utf-8'), 'blocs.py', 'exec'), bl.__dict__)
+    BL['mod'] = bl
+    return bl
+
+def retire_robot(b):
+    if b in S.bots: S.bots.remove(b)
+    if b.writer is None: b.conn = False; return
+    try: b.writer.close()
+    except Exception: pass
+
+def verifie_proprio(peer, m, nom):
+    """Deux élèves avec le même prénom : le deuxième ne doit pas écraser le robot du premier."""
+    cle = str(m.get('cle', ''))[:40]; p = S.proprio.get(nom)
+    if p and p[0] != cle and p[1].alive: raise ValueError(f"Le nom « {nom} » est déjà utilisé sur un autre PC : ajoute l'initiale de ton nom de famille.")
+    S.proprio[nom] = (cle, peer); peer.cle = cle
+
+def lire_roles(m, maxi):
+    """Lit et vérifie ce qu'envoie un élève : un robot (stats + prog) ou des rôles. Renvoie (nom, rôles, total) ou lève ValueError avec un message clair."""
+    bl = load_blocs()
+    if not str(m.get('nom', '')).strip(): raise ValueError("Écris ton nom d'abord.")
+    nom = clean(m.get('nom', '')); rin = m.get('roles')
+    if m.get('mode') != 'expert' and not isinstance(rin, list): rin = [{'nom': 'Robot', 'stats': m.get('stats'), 'prog': m.get('prog'), 'n': 1}]
+    if not isinstance(rin, list) or not 1 <= len(rin) <= 3: raise ValueError('Il faut entre 1 et 3 rôles.')
+    roles = []; total = 0
+    for i, x in enumerate(rin):
+        try: n = max(0, min(ROB_JOUEUR, int(x.get('n', 0))))
+        except Exception: n = 0
+        if n == 0: continue
+        try: st = {k: int(x['stats'][k]) for k in STATS}
+        except Exception: raise ValueError('Réglages incomplets.')
+        ou = f'Rôle {i + 1} : les' if len(rin) > 1 else 'Tes'
+        if any(not 1 <= v <= 5 for v in st.values()) or sum(st.values()) != POINTS:
+            raise ValueError(f'{ou} réglages doivent faire exactement {POINTS} points au total (là : {sum(st.values())}).')
+        try: prog = bl.valider(x.get('prog'))
+        except (ValueError, KeyError, TypeError, AttributeError) as e: raise ValueError('Programme refusé : %s' % e)
+        roles.append({'nom': clean(x.get('nom', ''), 12) if str(x.get('nom', '')).strip() else f'Rôle {i + 1}', 'st': st, 'prog': prog, 'n': n}); total += n
+    if total < 1: raise ValueError('Mets au moins 1 robot dans un rôle.')
+    if total > maxi: raise ValueError(f'{maxi} robot(s) au maximum par élève (là : {total}).')
+    return nom, roles, total
+
+def bloc_register(peer, m):
+    """Un élève envoie son robot (réglages + programme en blocs). Même nom = mise à jour du programme."""
+    def err(txt): send(peer, {'t': 'err', 'm': txt})
+    try: nom, roles, _ = lire_roles(dict(m, mode='normal', roles=None), 1)
+    except ValueError as e: return err(str(e))
+    eq = 'B' if str(m.get('equipe', 'A')).upper() == 'B' else 'A'
+    st, prog = roles[0]['st'], roles[0]['prog']; bl = load_blocs()
+    if S.cfg['mode'] == 'expert': return err('La partie se joue en mode CAPITAINES : passe dans ce mode pour envoyer ton essaim.')
+    live = next((b for b in S.bots if b.nom == nom and b.conn), None)
+    if live and (live.pg is None or getattr(live, 'demo', False)):
+        return err(f'Le nom « {nom} » est déjà pris par un autre robot : choisis-en un autre.')
+    try: verifie_proprio(peer, m, nom)
+    except ValueError as e: return err(str(e))
+    ancien = clean(m.get('ancien', '')) if m.get('ancien') else None
+    if ancien and ancien != nom and S.phase != 'jeu' and S.proprio.get(ancien, ('',))[0] == peer.cle:          # il a changé de nom : on retire l'ancien robot
+        for b in [b for b in S.bots if b.nom == ancien and b.pg is not None]: retire_robot(b)
+    if live:
+        live.pg.set(prog)
+        if S.phase == 'jeu':
+            if live.st != st or live.eq != eq: return send(peer, {'t': 'bloc_ok', 'nom': nom, 'maj': True, 'note': 'Programme mis à jour. Les réglages ne changent pas pendant un match.'})
+        else: live.st = st; live.eq = eq
+        vbroadcast(lobby_msg())
+        return send(peer, {'t': 'bloc_ok', 'nom': nom, 'maj': True})
+    if S.phase == 'jeu': return err('Un match est en cours : attends la fin pour entrer (ton programme est gardé dans ta page).')
+    if len([b for b in S.bots if b.conn]) >= MAXBOTS:
+        return err(f'Salon complet ({MAXBOTS} robots).')
+    b = Bot(S.next_id, nom, eq, st, None); S.next_id += 1
+    b.pg = bl.Programme(prog); b.blocs = True; neuf_agent(b); S.bots.append(b)
+    print(f'[{now()}] robot en blocs « {nom} » envoyé (équipe {eq}) {st}')
+    vbroadcast(lobby_msg())
+    send(peer, {'t': 'bloc_ok', 'nom': nom, 'maj': False})
+
+def clean(txt, n=14):
+    return re.sub(r'[^\w \-]', '', str(txt), flags=re.UNICODE).strip()[:n] or 'Robot'
+
+def make_robot(q, host):
+    """Fabrique le programme de l'élève (robot_modele.py) avec son nom, ses réglages et l'adresse du serveur."""
+    t = FILES['robot_modele.py'].decode('utf-8')
+    def num(k):
+        try: return max(1, min(5, int(q.get(k, ['2'])[0])))
+        except Exception: return 2
+    nom = clean(q.get('nom', ['MonNom'])[0]); eq = 'B' if q.get('equipe', ['A'])[0].upper() == 'B' else 'A'
+    t = re.sub(r'^SERVEUR = .*$', 'SERVEUR = "%s"      # adresse du serveur du prof (déjà réglée pour toi)' % host.replace('"', ''), t, count=1, flags=re.M)
+    blk = ('robot = Robot("%s", equipe="%s",\n              vision=%d, vitesse=%d, force=%d, batterie=%d, radio=%d,     # total = 10 !\n              serveur=SERVEUR, port=%d)'
+           % (nom, eq, num('vision'), num('vitesse'), num('force'), num('batterie'), num('radio'), RPORT))
+    t = re.sub(r'robot = Robot\(.*?serveur=SERVEUR\)', lambda m: blk, t, count=1, flags=re.S)
+    return t
+
+# ═════════════════════════ Mode expert : un élève = plusieurs robots répartis en rôles ═════════════════════════
+def expert_register(peer, m):
+    def err(txt): send(peer, {'t': 'err', 'm': txt})
+    try: nom, roles, total = lire_roles(dict(m, mode='expert'), ROB_JOUEUR)
+    except ValueError as e: return err(str(e))
+    eq = 'B' if str(m.get('equipe', 'A')).upper() == 'B' else 'A'
+    if S.cfg['mode'] != 'expert': return err('La partie se joue en mode ÉQUIPIERS (1 robot par élève) : passe dans ce mode pour envoyer ton robot.')
+    try: verifie_proprio(peer, m, nom)
+    except ValueError as e: return err(str(e))
+    if S.phase == 'jeu':
+        if nom not in S.joueurs or S.cfg.get('mode') != 'expert' or not S.game:
+            return err("Un match est en cours : attends la fin pour entrer (ton travail est gardé).")
+        neufs = {x['nom']: x['prog'] for x in roles}                # on retrouve chaque rôle par son nom (sinon par sa place)
+        for i, r0 in enumerate(S.joueurs[nom]['roles']):
+            p1 = neufs.get(r0['nom']) or (roles[i]['prog'] if i < len(roles) else None)
+            if p1 is None: continue
+            r0['prog'] = p1
+            for b in S.game.bots:
+                if b.joueur == nom and b.role == i: b.pg.set(p1)
+        return send(peer, {'t': 'bloc_ok', 'nom': nom, 'maj': True, 'expert': True,
+                           'note': 'Programmes mis à jour en direct ! (Les réglages et le nombre de robots attendront la fin du match.)'})
+    deja = nom in S.joueurs
+    if deja and S.joueurs[nom].get('demo'): return err(f'Le nom « {nom} » est déjà pris : choisis-en un autre.')
+    if not deja and S.cfg['format'] != 'tournoi' and S.cfg['equipes'] == 2 and len([j for j in S.joueurs.values() if j['eq'] == eq]) >= MAX_EQUIPE:
+        return err(f"L'équipe {eq} est complète ({MAX_EQUIPE} élèves). Choisis l'autre équipe.")
+    S.joueurs[nom] = {'nom': nom, 'eq': eq, 'roles': roles}
+    print(f'[{now()}] joueur expert « {nom} » (équipe {eq}) : {total} robots en {len(roles)} rôle(s)')
+    vbroadcast(lobby_msg())
+    send(peer, {'t': 'bloc_ok', 'nom': nom, 'maj': deja, 'expert': True, 'robots': total})
+
+def roles_demo():
+    bl = load_blocs()
+    return [{'nom': 'Éclaireur', 'st': dict(vision=4, vitesse=3, force=1, batterie=1, radio=1), 'prog': bl.exemple('eclaireur'), 'n': 3},
+            {'nom': 'Costaud', 'st': dict(vision=1, vitesse=2, force=4, batterie=2, radio=1), 'prog': bl.exemple('costaud'), 'n': 4},
+            {'nom': 'Relais', 'st': dict(vision=1, vitesse=2, force=1, batterie=3, radio=3), 'prog': bl.exemple('relais'), 'n': 3}]
+NOMS_DEMO = ('Morgane', 'Gradlon', 'Dahut', 'Merlin', 'Viviane', 'Conan', 'Azénor', 'Nominoë', 'Bran', 'Ysée', 'Tristan', 'Ahès')
+def add_demo_joueurs(n):
+    for _ in range(n):
+        nom = next((x for x in NOMS_DEMO if x not in S.joueurs), None)
+        if not nom: break
+        na = len([j for j in S.joueurs.values() if j['eq'] == 'A']); nb = len(S.joueurs) - na
+        eq = 'A' if S.cfg['equipes'] == 1 or na <= nb else 'B'
+        R = roles_demo(); reste = ROB_JOUEUR
+        for x in R: x['n'] = min(x['n'], reste); reste -= x['n']
+        S.joueurs[nom] = {'nom': nom, 'eq': eq, 'demo': True, 'roles': [x for x in R if x['n']]}
+    vbroadcast(lobby_msg())
+
+# ═════════════════════════ Piloter en direct : manette (1 robot) ou ordres radio (tout l'essaim) ═════════════════════════
+ORDRES = {'prog': 'suivez votre programme', 'explorer': 'explorez !', 'caisses': 'aux caisses !', 'base': 'rentrez à la base', 'point': 'tous au drapeau !', 'chaine': 'faites la chaîne radio', 'disperse': 'dispersez-vous'}
+def on_pilote(peer, m):
+    cle = str(m.get('cle', ''))[:40]
+    if peer.essai: g = (S.essais.get(peer.essai) or {}).get('g'); nom = (S.essais.get(peer.essai) or {}).get('nom')
+    else:
+        g = S.game if S.phase == 'jeu' else None; nom = clean(m.get('nom', ''))
+        if g and not g.cfg.get('pilote', True): return send(peer, {'t': 'err', 'm': 'Pour ce match, le prof a coupé le pilotage : seuls les programmes jouent !'})
+        if g and S.proprio.get(nom, ('',))[0] != cle: return send(peer, {'t': 'err', 'm': "Ce n'est pas ton robot (envoie-le d'abord depuis ce PC)."})
+    if not g: return
+    if g.cfg['mode'] == 'normal':
+        b = next((b for b in g.bots if b.nom == nom and b.pg is not None and hasattr(b.pg, 'manuel')), None)
+        if not b: return
+        a = m.get('a')
+        if a == 'on': b.pg.manette(True)
+        elif a == 'off': b.pg.manette(False)
+        elif b.pg.manuel is not None:
+            if a == 'dir': b.pg.manuel['dir'] = m.get('d') if m.get('d') in DIRS else None
+            elif a in ('saisir', 'activer', 'aide') or a in SIGNAUX: b.pg.manuel['file'] = (b.pg.manuel['file'] + [a])[-3:]
+        return
+    o = m.get('o'); eq = next((b.eq for b in g.bots if b.joueur == nom), None)
+    if o not in ORDRES or eq is None: return
+    try: role = int(m['role']) if m.get('role') is not None else None
+    except Exception: role = None
+    if g.tick - getattr(g, 'dernier_ordre', {}).get(nom, -99) < 2: return                     # pas de mitraillage
+    g.dernier_ordre = dict(getattr(g, 'dernier_ordre', {}), **{nom: g.tick})
+    try: x, y = max(0, min(g.W - 1, int(m.get('x', 0)))), max(0, min(g.H - 1, int(m.get('y', 0))))
+    except Exception: x = y = 0
+    if o == 'point': g.drapeaux[(nom, -1 if role is None else role)] = [x, y, eq, g.tick]
+    x0, y0, w, h = g.bases[eq]
+    g.poste(BID[eq], f'{nom} (base)', eq, ORDRES[o], 'ordre', 'role', role=role, joueur=nom, x=x0 + w // 2, y=y0 + h // 2, ordre={'o': o, 'x': x, 'y': y})
+
+# ═════════════════════════ Comptes élèves (sauvegarde du travail sur le serveur) ═════════════════════════
+SAVE_PATH = os.environ.get('ESSAIM_SAVE') or os.path.join(os.path.dirname(os.path.abspath(globals().get('__file__') or sys.argv[0] or '.')), 'essaim_sauvegarde.json')
+COMPTES = {}
+def charge_comptes():
+    try:
+        with open(SAVE_PATH, encoding='utf-8') as f: COMPTES.update(json.load(f))
+        print(f'  sauvegarde : {len(COMPTES)} compte(s) élève(s) retrouvé(s) dans {SAVE_PATH}')
+    except FileNotFoundError: print(f'  sauvegarde : fichier créé à la première sauvegarde ({SAVE_PATH})')
+    except Exception as e: print('⚠ fichier de sauvegarde illisible :', e)
+def sauve_comptes():
+    try:
+        tmp = SAVE_PATH + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f: json.dump(COMPTES, f, ensure_ascii=False)
+        os.replace(tmp, SAVE_PATH)
+    except Exception as e: print('⚠ sauvegarde impossible :', e)
+
+ESSAIS_CODE = {}
+def on_compte(peer, m):
+    def err(txt): send(peer, {'t': 'err', 'm': txt})
+    nom = clean(m.get('nom', '')) if str(m.get('nom', '')).strip() else ''
+    code = str(m.get('code', ''))
+    if not nom: return err("Écris ton nom pour ouvrir ton compte.")
+    if not re.fullmatch(r'\d{4}', code): return err('Ton code doit faire exactement 4 chiffres.')
+    c = COMPTES.get(nom)
+    if c is not None and c['code'] != code:
+        z = ESSAIS_CODE.setdefault(nom, [0, 0])
+        if time.time() - z[1] > 60: z[0] = 0
+        z[0] += 1; z[1] = time.time()
+        return err(f'Le nom « {nom} » existe déjà avec un autre code.' if z[0] <= 5 else 'Trop de codes faux : attends une minute.')
+    if c is not None and ESSAIS_CODE.get(nom, [0, 0])[0] > 5 and time.time() - ESSAIS_CODE[nom][1] < 60: return err('Trop de codes faux : attends une minute.')
+    if m['t'] == 'login':
+        if c is None:
+            COMPTES[nom] = {'code': code, 'etat': None}; sauve_comptes()
+            return send(peer, {'t': 'compte', 'nom': nom, 'nouveau': True})
+        return send(peer, {'t': 'compte', 'nom': nom, 'nouveau': False, 'etat': c['etat']})
+    etat = m.get('etat')                                   # 'sauver'
+    if not isinstance(etat, dict) or len(json.dumps(etat)) > 400000: return err('Sauvegarde refusée (trop grosse).')
+    COMPTES[nom] = {'code': code, 'etat': etat}; sauve_comptes()
+    send(peer, {'t': 'sauve', 'nom': nom})
+
+# ═════════════════════════ Écran (WebSocket) ═════════════════════════
+def on_viewer_message(peer, text):
+    try: m = json.loads(text)
+    except Exception: return
+    t = m.get('t')
+    if t == 'hello':
+        if m.get('pin') == PIN: peer.prof = True
+        peer.cle = str(m.get('cle', ''))[:40]
+        if m.get('essai'):                                 # l'écran d'un terrain d'essai privé
+            peer.essai = peer.cle or '?'; send(peer, {'t': 'role', 'prof': False})
+            e = S.essais.get(peer.essai)
+            if e: send(peer, e['g'].carte())
+            return
+        send(peer, {'t': 'role', 'prof': peer.prof})
+        send(peer, lobby_msg())
+        if S.phase == 'jeu' and S.game: send(peer, S.game.carte())
+    elif t == 'bloc':
+        bloc_register(peer, m)
+    elif t == 'expert':
+        expert_register(peer, m)
+    elif t == 'essai':
+        lance_essai(peer, m)
+    elif t == 'pilote':
+        on_pilote(peer, m)
+    elif t in ('login', 'sauver'):
+        on_compte(peer, m)
+    elif t in ('cfg', 'team', 'kick', 'teamj', 'kickj', 'demo', 'clear', 'start', 'stop', 'salon', 'tourraz', 'equilibre') and not peer.prof:
+        send(peer, {'t': 'err', 'm': 'Réservé au prof.'})
+    elif t == 'cfg' and S.phase != 'jeu':
+        c = S.cfg
+        if m.get('duree') in (60, 120, 180, 300, 600, 900): c['duree'] = m['duree']
+        if m.get('diff') in DIFFS: c['diff'] = m['diff']
+        if m.get('equipes') in (1, 2): c['equipes'] = m['equipes']
+        if m.get('carte') in CARTES: c['carte'] = m['carte']
+        if m.get('taille') in DIM: c['taille'] = m['taille']
+        if m.get('mode') in ('normal', 'expert'): c['mode'] = m['mode']; S.serie = None; S.result = None; S.phase = 'salon'
+        if m.get('radio') in RADIOS: c['radio'] = m['radio']
+        if m.get('manches') in (1, 3, 5): c['manches'] = m['manches']; S.serie = None
+        if m.get('format') in ('match', 'tournoi'): c['format'] = m['format']; S.serie = None; S.tour = None
+        if m.get('vit') in (1, 2, 4): c['vit'] = m['vit']
+        if 'pilote' in m: c['pilote'] = bool(m['pilote'])
+        if 'equipes' in m: S.serie = None
+        if isinstance(m.get('noms'), dict):
+            for q in 'AB':
+                if m['noms'].get(q): c['noms'] = dict(c['noms'], **{q: clean(m['noms'][q], 16).upper()})
+            S.noms = dict(c['noms'])
+        if m.get('defi') in DEFIS:
+            d = list(c.get('defis', []))
+            if m['defi'] in d: d.remove(m['defi'])
+            else: d.append(m['defi'])
+            c['defis'] = d
+        vbroadcast(lobby_msg())
+    elif t == 'team' and S.phase != 'jeu':
+        for b in S.bots:
+            if b.id == m.get('id') and m.get('eq') in ('A', 'B'): b.eq = m['eq']
+        vbroadcast(lobby_msg())
+    elif t == 'kick' and S.phase != 'jeu':
+        for b in list(S.bots):
+            if b.id == m.get('id'): S.proprio.pop(b.nom, None); retire_robot(b)
+        vbroadcast(lobby_msg())
+    elif t == 'teamj' and S.phase != 'jeu':
+        j = S.joueurs.get(m.get('nom'))
+        if j and m.get('eq') in ('A', 'B'): j['eq'] = m['eq']
+        vbroadcast(lobby_msg())
+    elif t == 'kickj' and S.phase != 'jeu':
+        S.joueurs.pop(m.get('nom'), None); S.proprio.pop(m.get('nom'), None); vbroadcast(lobby_msg())
+    elif t == 'demo' and S.phase != 'jeu':
+        if S.cfg.get('mode') == 'expert': add_demo_joueurs(int(m.get('n', 2)))
+        else: add_demo(max(1, min(20, int(m.get('n', 3)))))
+    elif t == 'clear' and S.phase != 'jeu':
+        S.joueurs.clear(); S.proprio.clear(); S.tour = None; S.serie = None
+        for b in list(S.bots): retire_robot(b)
+        vbroadcast(lobby_msg())
+    elif t == 'tourraz' and S.phase != 'jeu':
+        S.tour = None; S.result = None; S.phase = 'salon'; S.game = None; vbroadcast(lobby_msg())
+    elif t == 'equilibre' and S.phase != 'jeu':             # répartit la classe en deux équipes de même taille, au hasard
+        l = list(S.joueurs.values()) if S.cfg['mode'] == 'expert' else list(S.bots)
+        random.shuffle(l)
+        for i, q in enumerate(l):
+            e = 'AB'[i % 2]
+            if isinstance(q, dict): q['eq'] = e
+            else: q.eq = e
+        vbroadcast(lobby_msg())
+    elif t == 'start' and S.phase != 'jeu':
+        err = start_game()
+        if err: send(peer, {'t': 'err', 'm': err})
+        else: vbroadcast(lobby_msg())
+    elif t == 'stop' and S.phase == 'jeu':
+        stop_game()
+    elif t == 'salon' and S.phase == 'fin':
+        S.phase = 'salon'; S.result = None; S.game = None
+        if S.serie and S.serie['fini']: S.serie = None
+        vbroadcast(lobby_msg())
+
+def peer_is_local(writer):
+    try: return (writer.get_extra_info('peername') or ('',))[0] in ('127.0.0.1', '::1')
+    except Exception: return False
+
+# ═════════════════════════ Robots (TCP, une ligne JSON par message) ═════════════════════════
+async def handle_robot(reader, writer):
+    bot = None
+    try:
+        line = await asyncio.wait_for(reader.readline(), 15)
+        m = json.loads(line.decode('utf-8'))
+        if m.get('t') != 'hello': return
+        nom = (str(m.get('nom', '')).strip()[:14]) or 'Robot'
+        eq = 'B' if str(m.get('equipe', 'A')).upper() == 'B' else 'A'
+        st = m.get('stats') or {}
+        try: st = {k: int(st[k]) for k in STATS}
+        except Exception:
+            writer.write((json.dumps({'t': 'err', 'm': 'Réglages incomplets : il faut ' + ', '.join(STATS) + '.'}) + '\n').encode()); await writer.drain(); return
+        if any(not 1 <= v <= 5 for v in st.values()) or sum(st.values()) != POINTS:
+            writer.write((json.dumps({'t': 'err', 'm': f'Tes réglages doivent faire exactement {POINTS} points au total, chacun entre 1 et 5 (là : {sum(st.values())}).'}) + '\n').encode()); await writer.drain(); return
+        if S.phase == 'jeu':
+            writer.write((json.dumps({'t': 'err', 'm': 'Un match est en cours : attends la fin pour entrer.'}) + '\n').encode()); await writer.drain(); return
+        nom = clean(nom)
+        old = next((b for b in S.bots if b.nom == nom and not b.conn), None)
+        if old: S.bots.remove(old)
+        if len([b for b in S.bots if b.conn]) >= MAXBOTS:
+            writer.write((json.dumps({'t': 'err', 'm': f'Salon complet ({MAXBOTS} robots).'}) + '\n').encode()); await writer.drain(); return
+        names = {b.nom for b in S.bots}
+        base = nom; i = 2
+        while nom in names: nom = f'{base}{i}'; i += 1
+        bot = Bot(S.next_id, nom, eq, st, writer); S.next_id += 1
+        S.bots.append(bot)
+        print(f'[{now()}] robot « {nom} » connecté (équipe {eq}) {st}')
+        bsend(bot, {'t': 'ok', 'nom': nom, 'id': bot.id, 'W': W, 'H': H})
+        vbroadcast(lobby_msg())
+        while True:
+            line = await reader.readline()
+            if not line: break
+            try: m = json.loads(line.decode('utf-8'))
+            except Exception: continue
+            if m.get('t') == 'act':
+                bot.pending = m.get('a') if isinstance(m.get('a'), dict) else None
+    except (asyncio.IncompleteReadError, ConnectionError, asyncio.TimeoutError, OSError, ValueError):
+        pass
+    finally:
+        if bot:
+            bot.conn = False
+            print(f'[{now()}] robot « {bot.nom} » déconnecté')
+            if S.phase != 'jeu' and bot in S.bots: S.bots.remove(bot)
+            vbroadcast(lobby_msg())
+        try: writer.close()
+        except Exception: pass
+
+# ═════════════════════════ HTTP + WebSocket (écran) ═════════════════════════
+async def handle(reader, writer):
+    peer = Peer(writer)
+    try:
+        head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 10)
+        lines = head.decode('latin-1').split('\r\n')
+        path = lines[0].split(' ')[1] if len(lines[0].split(' ')) > 1 else '/'
+        hd = {}
+        for l in lines[1:]:
+            if ':' in l:
+                k, v = l.split(':', 1); hd[k.strip().lower()] = v.strip()
+        if hd.get('upgrade', '').lower() == 'websocket':
+            acc = base64.b64encode(hashlib.sha1(hd['sec-websocket-key'].encode() + GUID).digest()).decode()
+            writer.write(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n' % acc).encode())
+            await writer.drain()
+            try: peer.prof = LOCAL_PROF and (writer.get_extra_info('peername') or ('',))[0] in ('127.0.0.1', '::1')
+            except Exception: peer.prof = False
+            S.viewers.append(peer)
+            buf = b''
+            while True:
+                fin, op, data = await read_frame(reader)
+                if op == 8: break
+                if op == 9: writer.write(frame(10, data)); continue
+                if op in (1, 0):
+                    buf += data
+                    if fin:
+                        on_viewer_message(peer, buf.decode('utf-8', 'replace')); buf = b''
+        else:
+            u = urlparse(path); p = u.path; fname = None
+            if p in ('/', '/index.html'): body, ct = FILES['index.html'], 'text/html; charset=utf-8'
+            elif p == '/suivi': body, ct = FILES['index.html'], 'text/html; charset=utf-8'
+            elif p in ('/eleve', '/eleve.html'): body, ct = FILES['eleve.html'], 'text/html; charset=utf-8'
+            elif p == '/mon_robot.py':
+                host = hd.get('host', 'localhost').rsplit(':', 1)[0] if not hd.get('host', '').startswith('[') else 'localhost'
+                body, ct, fname = make_robot(parse_qs(u.query), host).encode('utf-8'), 'text/plain; charset=utf-8', 'mon_robot.py'
+            elif p.lstrip('/') in FILES and p.lstrip('/') not in ('index.html', 'eleve.html'): body, ct, fname = FILES[p.lstrip('/')], 'text/plain; charset=utf-8', p.lstrip('/')
+            else: body = None
+            if body is not None:
+                extra = (b'Content-Disposition: attachment; filename="' + fname.encode() + b'"\r\n') if fname else b''
+                writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: ' + ct.encode() + b'\r\n' + extra + b'Cache-Control: no-store\r\nContent-Length: ' + str(len(body)).encode() + b'\r\nConnection: close\r\n\r\n' + body)
+            else:
+                writer.write(b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+            await writer.drain()
+    except (asyncio.IncompleteReadError, ConnectionError, asyncio.TimeoutError, OSError):
+        pass
+    except Exception as e:
+        print('erreur:', repr(e))
+    finally:
+        peer.alive = False
+        try: writer.close()
+        except Exception: pass
+
+def local_ips():
+    ips = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(('8.8.8.8', 80)); ips.add(s.getsockname()[0]); s.close()
+    except Exception: pass
+    res = []
+    def _resout():                                           # peut bloquer plusieurs secondes sur certains réseaux : on n'attend pas plus de 1,5 s
+        try: res.extend(socket.gethostbyname_ex(socket.gethostname())[2])
+        except Exception: pass
+    th = threading.Thread(target=_resout, daemon=True); th.start(); th.join(1.5)
+    for i in list(res):
+        if not i.startswith('127.'): ips.add(i)
+    return sorted(ips)
+
+TACHES = []
+async def main():
+    IPS[:] = local_ips()
+    charge_comptes()
+    srv1 = await asyncio.start_server(handle, '0.0.0.0', PORT)
+    srv2 = await asyncio.start_server(handle_robot, '0.0.0.0', RPORT)
+    TACHES[:] = [asyncio.get_event_loop().create_task(game_loop()), asyncio.get_event_loop().create_task(essais_loop())]    # gardées en mémoire (sinon Python peut les arrêter)
+    print('=' * 64)
+    print(' ESSAIM — serveur prêt (Ctrl+C pour arrêter)')
+    print('=' * 64)
+    ips = IPS or ['(adresse inconnue)']
+    print(f' ÉCRAN du jeu (prof)  : http://localhost:{PORT}')
+    for ip in ips:
+        print(f' ÉCRAN (lecture seule): http://{ip}:{PORT}')
+    print(f' ÉCRAN du prof sur un autre PC : http://{ips[0]}:{PORT}/?prof={PIN}   (depuis ce PC : sans code)')
+    print(f' PAGE ÉLÈVES         : http://{ips[0]}:{PORT}/eleve   (réglage du robot + téléchargement du programme)')
+    print('-' * 64)
+    async with srv1, srv2:
+        await asyncio.gather(srv1.serve_forever(), srv2.serve_forever())
+
+FILES = {}
+FILES['index.html'] = zlib.decompress(base64.b64decode(
+    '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'))
+FILES['eleve.html'] = zlib.decompress(base64.b64decode(
+    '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'
+    'Lf6cxoP+3sr/BW+AioM='))
+FILES['essaim.py'] = zlib.decompress(base64.b64decode(
+    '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'))
+FILES['robot_modele.py'] = zlib.decompress(base64.b64decode(
+    'eNrVVsFu20YQvfMrJsxBoiuzkZMUrhAhcFMdHMR2IdtFgcAwVuRI3pTcpXe5gtWTT0GPRZEPKHporZ576Zl/4i/pzJKUJbdGm2MEAVySO7Nv3ryZ4WPY3tqGRKdSzQbg'
+    'yun2Lj8JHsPth+tP8U/I4eDoEMZHXx2dQKGdgQzhHToYHR/v7R8A3F5/AMh1Wt3Qi+oXCj4vsmpZomHbN0IlCPQvjJ4ZkecIYo4JnFxopRbQnWhXagVjpyLY+2Zc/XjM'
+    '/i2aOdJRqWO7afwJ8zc1Oge0VsgcZF5oU8JWEByPxt+OTscwhLD/5U7c/2I37sc7T0LwP4r2/U+QdURqyBIhJa6qJXEoPPtMSUCUjKubGd0yf0ZPdAkD6D+hHElVWhh9'
+    't/fqZHQwOjzpQXIhLh2CqZazTMwQUJUGoQ9YwnPmFmAurSQ3QC7eOXvpOrr6C0oHcy0tJcloJ7NMmDSC9jeXpcdGFpTxiUQFKSVaWLQep8VEqxS996k2pADvna4MhVwX'
+    '6K6A+UAD3URIy5YZCSyl6+37n0FmMBWuhOoPRltkzkrShIVHkXc6ESWZStwEUGJeWJKYUCXfpkgRGDBIFJgZnUQCzQTZ2hqZEanU8M+4KYKMYNBuipL8V8tLJwuJdHw3'
+    '80xaFK4xtz4zJTPLRgmt6ULk8l3OuZ+hjYI6R0MY87UbHmh1qPOwB8iucRjuhb0ANn51VoY7vZZtXnoyedESwGsPhBb3HDR1NGzkFgVBkOKUWElkiqZrooE3CMNwrygw'
+    'Y41xBddyKbnYU1/sMby6ICWQFk4PRyCSksUy8DQnROrnQPK2kheZSC78EwanSL8xOQ+CWtX9CF6TX0qVBadYLZx15p6Y62CeVzf0dM4s53WSYm8pp2BiL5XBKsDJFTGw'
+    'IDpNnHg9n/P+brTaYGKRZWjO2V233r32EktnVItrh3B1hITS6IJ1CWmnWio0M68u2stM3CmnboMrTa1hxMboBa1TaUump7t1D2EEW9CPn8FnsDvwxwsi4YfWKW808HKF'
+    '1PtNhbKN9WAjxRRkw/Na5JhZ3Nz2n2R9JGFPI9jPYAFiPY1UQGWtn+rPslr2uAIosdaRbOoQp9z96hki2tK36LJGAaKWka0JTWq43vc59yGpWsTESQJCpZC8DandpTY8'
+    'gxe829fGYE0CtS67D8XxzAuSGpWifeuxsP4J0nqPaoF2FjAXLchCWysnXOdDeJtwgIRMqhVw67H+G0qPX1FD4LdGWgzPztrgVl7vQmE2cqm6q1c9+B4Xw0zkk1RAMlgX'
+    'HHm8Cs967HkRnkUPlMS9XQ8w9DyCY6m06lHgeFVk2jTyFzTNVSp9Kn3H892XpjmXct0um+qlsqgNOQ+N29V8hOoaTo724esRvD46HY3hEeyn1IdsfcpUSDpwJmZUWHd+'
+    'KQ0fN4TrQ+lT5Vd44zv05rTRNCwmaGlwchB3k8Z3bEunoSIBIgmkbefg+aaqC/f2CfrTMGrPAJa9wRkNS9wYAPSw+t1Z4Fpm89Xzhk/ODAjuy3zO2siJ1+GftrPef0VN'
+    'aAgl2hUMu55FpFg+3rJiaUDlMqNQ2t5Ca+NzxF8ROY/n/+m7+Tzwzt9p1+QiyTg7zvQYME1qwwETcpKhS2+vf1v3PW4Y4crQuBqmxC1PXEsZ2JaZhZfQrtp8dJgS6odB'
+    'PT9jf3y3mWBR8DfZmDPW'))
+FILES['robots_demo.py'] = zlib.decompress(base64.b64decode(
+    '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'))
+FILES['blocs.py'] = zlib.decompress(base64.b64decode(
+    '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'))
+
+
+if __name__ == '__main__':
+    try: asyncio.run(main())
+    except KeyboardInterrupt: print('\nArrêt.')

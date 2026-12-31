@@ -1,0 +1,561 @@
+<!DOCTYPE html><html lang="fr"><head><script src="../_moteur/pont.js"></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ESSAIM — programme ton essaim</title>
+<style>
+:root{--mv:#4c97ff;--ca:#f28a1c;--eq:#2b8a37;--co:#b87f00;--ra:#7a4fe0;--cd:#157a9e;--nuit:#0f1c3a}
+*{box-sizing:border-box}
+body{font-family:"Segoe UI",Arial,sans-serif;margin:0;background:#e9eef7;color:#14213d;font-size:15px}
+header{background:var(--nuit);color:#fff;padding:10px 20px;display:flex;align-items:center;gap:16px;border-bottom:4px solid #ff7a1a}
+header h1{margin:0;font-size:22px;letter-spacing:4px}
+header small{color:#ffb066;font-size:13px}
+main{max-width:1240px;margin:0 auto;padding:10px 14px 40px}
+.panel{background:#fff;border-radius:12px;padding:10px 14px;margin:10px 0;box-shadow:0 2px 6px rgba(15,28,58,.12)}
+h2{margin:0 0 8px;font-size:15px;letter-spacing:1.5px;text-transform:uppercase;color:#fff;background:var(--nuit);display:inline-block;padding:3px 12px;border-radius:6px;border-left:6px solid #ff7a1a}
+/* —— réglages —— */
+#cfg{display:block}
+#ident{display:flex;flex-direction:column;gap:8px}
+#ident label{font-weight:700;font-size:13px}
+#ident input[type=text]{font-size:18px;padding:5px 9px;border:2px solid var(--nuit);border-radius:8px;width:190px}
+#ident select{font-size:18px;padding:4px;border:2px solid var(--nuit);border-radius:8px}
+.sts{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:2px 24px}
+.st{display:flex;align-items:center;gap:8px;padding:2px 0}
+.st label{min-width:74px;font-weight:700}
+.st button{width:30px;height:30px;font-size:19px;font-weight:700;border:2px solid var(--nuit);border-radius:8px;background:#fff;cursor:pointer;line-height:1}
+.st button:hover{background:#ffe6cc}
+.st b{display:inline-block;min-width:20px;text-align:center;font-size:19px}
+.pts{letter-spacing:2px;font-size:15px;color:#ff7a1a}
+.st small{color:#51607f}
+#tot{font-size:18px;font-weight:700;border:2px solid var(--nuit);border-radius:8px;padding:1px 10px}
+#tot.ok{background:#1f9d4a;color:#fff;border-color:#1f9d4a}
+/* —— éditeur —— */
+#ed{display:grid;grid-template-columns:268px 1fr;gap:12px;align-items:start}
+#pal{background:#f3f6fc;border:2px solid #cfd8ea;border-radius:10px;padding:8px;max-height:74vh;overflow:auto;position:sticky;top:6px}
+#pal h3{margin:8px 2px 4px;font-size:12px;letter-spacing:1px;text-transform:uppercase;color:#51607f}
+#pal h3:first-child{margin-top:0}
+#pal .blk,#pal .cond{margin:0 0 5px;font-size:13px}
+#pal.trash{background:#ffd9d9;border-color:#e03131}
+#ws{background:#fff;border:2px solid #cfd8ea;border-radius:10px;padding:12px 14px 40px;min-height:430px;background-image:radial-gradient(#d6deee 1.2px,transparent 1.2px);background-size:18px 18px}
+.hat{display:inline-block;background:#ffbf00;color:#3d2e00;font-weight:800;padding:6px 16px 5px;border-radius:18px 18px 4px 4px;margin-bottom:3px;box-shadow:0 2px 0 rgba(0,0,0,.25)}
+.loop{color:#51607f;font-size:13px;margin-top:8px;font-style:italic}
+#root{min-height:30px;max-width:640px}
+.w{margin:0 0 3px}
+.w.ib{box-shadow:0 -4px 0 #ff3d71}.w.ia{box-shadow:0 4px 0 #ff3d71}
+#root.fin{box-shadow:0 4px 0 #ff3d71}
+.blk{position:relative;border-radius:8px;color:#fff;font-weight:600;padding:5px 8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;box-shadow:0 2px 0 rgba(0,0,0,.28);cursor:grab;user-select:none;font-size:14px;line-height:1.25}
+.blk.dragging,.cond.dragging{opacity:.35}
+.mv{background:#2f78dd}.ca{background:#cf6d06}.ra{background:var(--ra)}.eq{background:var(--eq)}.co{background:var(--co)}
+.ct{display:block;padding:0}
+.ct>.hd,.ct>.mid{padding:5px 8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ct>.mid{background:rgba(0,0,0,.12)}
+.ct>.in{margin:0 0 0 16px;padding:3px 3px 3px 6px;background:rgba(0,0,0,.16);min-height:16px;border-radius:0 0 0 6px}
+.ct>.ft{height:9px}
+.zn{border:2px dashed rgba(255,255,255,.7);border-radius:6px;color:rgba(255,255,255,.85);font-size:12px;font-weight:500;text-align:center;padding:3px;margin:2px 0}
+.zn.over{background:rgba(255,255,255,.35)}
+.cond{display:inline-flex;align-items:center;gap:5px;background:var(--cd);color:#fff;border-radius:14px;padding:1px 9px;font-size:13px;font-weight:600;cursor:grab;box-shadow:inset 0 0 0 2px rgba(0,0,0,.2);user-select:none;vertical-align:middle}
+.cs{display:inline-flex;align-items:center;min-width:38px;min-height:24px;border-radius:14px;background:rgba(0,0,0,.22);border:2px dashed rgba(255,255,255,.7);justify-content:center;color:rgba(255,255,255,.7);font-size:12px}
+.cs.has{border:0;background:none;min-width:0;min-height:0}
+.cs.over{outline:3px solid #fff;background:rgba(255,255,255,.35)}
+.cond select,.cond input{font:inherit;font-size:13px;border:0;border-radius:6px;color:#14213d;background:#fff}.cond input[type=number]{width:44px}
+.blk select,.blk input{font:inherit;font-size:13px;border:0;border-radius:6px;padding:1px 4px;color:#14213d;background:#fff}
+.blk input[type=number]{width:52px}
+.blk input[type=text]{width:150px}
+.x{margin-left:auto;cursor:pointer;background:rgba(0,0,0,.28);border:0;color:#fff;border-radius:50%;width:19px;height:19px;font-size:11px;line-height:17px;padding:0}
+.x:hover{background:#e03131}
+.cond .x{margin-left:2px;width:16px;height:16px;line-height:14px;font-size:10px}
+/* —— barre d'outils / envoi —— */
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 8px;align-items:center}
+.btn{font:inherit;font-weight:700;border:2px solid var(--nuit);border-radius:9px;background:#fff;color:var(--nuit);padding:5px 12px;cursor:pointer}
+.btn:hover{background:#ffe6cc}
+.btn.go{background:#ff7a1a;border-color:#ff7a1a;color:#fff;font-size:19px;padding:9px 24px;letter-spacing:1px}
+.btn.go:hover{background:#e86a0c}
+.btn.go.off{opacity:.45;pointer-events:none}
+#etat{font-weight:600}
+#etat.ok{color:#1f8a3b}#etat.ko{color:#d6291f}
+.pastille{display:inline-block;width:12px;height:12px;border-radius:50%;background:#999;margin-right:6px;vertical-align:middle}
+.pastille.on{background:#1f9d4a}
+details{margin:10px 0}
+summary{cursor:pointer;font-weight:700;padding:8px 14px;background:#fff;border-radius:10px}
+details .in{background:#fff;padding:6px 14px 12px;border-radius:0 0 10px 10px}
+.dl{display:inline-block;border:3px solid var(--nuit);border-radius:10px;padding:6px 14px;font-weight:700;text-decoration:none;color:var(--nuit);background:#fff;margin:4px 6px 4px 0}
+.dl.off{opacity:.35;pointer-events:none}
+.fiche table{border-collapse:collapse;width:100%;margin:4px 0}.fiche th,.fiche td{border:1.5px solid #000;padding:3px 7px;text-align:left;vertical-align:top}
+.fiche pre{border:1.5px solid #000;padding:6px 10px;background:#f4f4f4;overflow:auto}.fiche code,.fiche pre{font-family:Consolas,monospace;font-size:13px}
+.fiche h1{font-size:20px}.fiche h2{background:none;color:#000;border-left:6px solid #000;padding-left:8px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}.box{border:2px dashed #000;padding:6px 10px;margin:6px 0}
+
+#acc{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#acc input{font-size:18px;padding:5px 9px;border:2px solid var(--nuit);border-radius:8px}
+#code{width:84px;letter-spacing:6px;text-align:center}
+#accmsg{font-weight:600;font-size:13px}#accmsg.ok{color:#1f8a3b}#accmsg.ko{color:#d6291f}
+.modes{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
+.modes .btn.on{background:var(--nuit);color:#fff}
+#tabs{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:4px 0 8px}
+#tabs .tab{font:inherit;font-weight:700;border:2px solid var(--nuit);border-bottom-width:5px;border-radius:9px 9px 4px 4px;background:#fff;padding:5px 12px;cursor:pointer}
+#tabs .tab.on{background:#ff7a1a;border-color:#ff7a1a;color:#fff}
+#roleBar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:4px 0}
+#roleBar input[type=text]{font-size:16px;padding:3px 8px;border:2px solid var(--nuit);border-radius:8px;width:150px}
+#totR{font-size:18px;font-weight:700;border:2px solid var(--nuit);border-radius:8px;padding:1px 10px}#totR.ok{background:#1f9d4a;color:#fff;border-color:#1f9d4a}
+.hid{display:none!important}
+#cartes{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}
+#cartes button{font:inherit;text-align:left;border:3px solid #cfd8ea;border-radius:12px;background:#fff;color:var(--nuit);padding:9px 14px;cursor:pointer;display:flex;gap:12px;align-items:center}
+#cartes button.on{border-color:#ff7a1a;background:#fff4ea}#cartes button b{font-size:17px}#cartes .ic{font-size:30px}#cartes small{color:#41506e;font-size:14px}
+#modeinfo{font-weight:600;margin-top:6px;color:#8a4300}
+#ban{display:none;position:sticky;top:0;z-index:20;background:#1f7a3d;color:#fff;font-weight:700;font-size:17px;padding:9px 18px;align-items:center;gap:14px;justify-content:center;flex-wrap:wrap}
+#ban a{background:#fff;color:#14532b;border-radius:9px;padding:6px 16px;text-decoration:none}
+#essai iframe{width:100%;height:560px;border:0;border-radius:12px;background:#07041a;display:block}
+#essai .op{display:flex;gap:8px 16px;flex-wrap:wrap;align-items:center;margin-bottom:8px}#essai label{font-weight:600}
+#essai select{font:inherit;padding:3px;border:2px solid var(--nuit);border-radius:8px}
+#ws{max-height:78vh;overflow:auto}.st label{min-width:96px!important}
+.savoir{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:10px}.savoir div{border-left:5px solid var(--ra);background:#f4f1fd;border-radius:0 10px 10px 0;padding:8px 12px;line-height:1.4}
+#pal .aidebloc{font-size:13px;color:#41506e;margin:0 2px 7px}
+@media (max-width:800px){#ed{grid-template-columns:1fr}#pal{position:static;max-height:300px}#cartes{grid-template-columns:1fr}}
+</style></head><body>
+<header><h1>ESSAIM</h1><div><b>Programme des robots qui s'entraident</b><br><small>Règle, empile des blocs, teste sur ton terrain d'essai, puis envoie !</small></div></header>
+<div id="ban"><span id="bantx"></span><a id="banA" href="/suivi" target="essaim_cockpit">🎮 Ouvrir le cockpit</a></div>
+<main>
+
+<div class="panel"><h2>0 · Moi et mon compte</h2>
+<div id="acc">
+ <div><label style="font-weight:700;font-size:13px">Ton nom</label><br><input id="nom" type="text" maxlength="14" placeholder="ex. Léa"></div>
+ <div><label style="font-weight:700;font-size:13px">Ton équipe</label><br><select id="eq" style="font-size:18px;padding:4px;border:2px solid var(--nuit);border-radius:8px"><option>A</option><option>B</option></select></div>
+ <div><label style="font-weight:700;font-size:13px">Ton code (4 chiffres)</label><br><input id="code" type="text" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="off"></div>
+ <div style="align-self:end"><button class="btn" id="login">🔑 Ouvrir / créer mon compte</button></div>
+ <div style="align-self:end"><span id="accmsg">Sans compte, ton travail reste seulement sur cet ordinateur.</span></div>
+</div>
+<div id="cartes">
+ <button id="mNormal"><span class="ic">🤝</span><span><b>ÉQUIPIER</b><br><small>J'ai 1 robot. On collabore à plusieurs dans la même équipe : répartissez-vous les rôles et inventez vos signaux.</small></span></button>
+ <button id="mExpert"><span class="ic">👑</span><span><b>CAPITAINE</b><br><small>J'ai tout un essaim (<span id="rmaxt">10</span> robots, 3 rôles) : je le programme et je lui donne des ordres.</small></span></button></div>
+<div id="modeinfo"></div>
+<div style="color:#51607f;font-size:13px;margin-top:4px" id="accHelp">Avec un compte (nom + code), ton travail est sauvegardé dans ce navigateur : tu le retrouves à la séance suivante, sur n'importe quel PC. Retiens bien ton code !</div>
+</div>
+
+<div class="panel" id="rolesPanel"><h2>👑 Mon essaim : les rôles</h2>
+<div id="tabs"></div>
+<div id="roleBar">
+ <span>Nom du rôle <input id="rnom" type="text" maxlength="12"></span>
+ <span>Modèle : <select id="rmod"><option value="">— choisir —</option><option value="eclaireur">🔭 Éclaireur (réglages + programme)</option><option value="costaud">💪 Costaud (réglages + programme)</option><option value="relais">📡 Relais (réglages + programme)</option><option value="equilibre">⚖ Équilibré (réglages seuls)</option></select></span>
+ <span>Robots de ce rôle <button class="btn" id="rminus" style="padding:0 9px">−</button> <b id="rn" style="display:inline-block;min-width:22px;text-align:center;font-size:19px">0</b> <button class="btn" id="rplus" style="padding:0 9px">+</button></span>
+ <span>Total robots <span id="totR">0 / 10</span></span>
+ <button class="btn" id="rdel">🗑 Supprimer ce rôle</button>
+</div>
+<div style="color:#51607f;font-size:13px">Chaque rôle a ses <b>10 points de réglages</b> et son <b>programme</b>. Tu répartis ensuite tes robots entre les rôles (10 au maximum en tout).</div>
+</div>
+
+<div class="panel"><h2>1 · Règle ton robot</h2>
+<div id="cfg">
+ <div>
+  <div class="sts">
+   <div class="st"><label>👁 Vision</label><button data-k="vision" data-d="-1">−</button><b id="v-vision">2</b><button data-k="vision" data-d="1">+</button><span class="pts" id="p-vision"></span><small>jusqu'où tu vois</small></div>
+   <div class="st"><label>⚡ Vitesse</label><button data-k="vitesse" data-d="-1">−</button><b id="v-vitesse">2</b><button data-k="vitesse" data-d="1">+</button><span class="pts" id="p-vitesse"></span><small>cases par seconde</small></div>
+   <div class="st"><label>💪 Force</label><button data-k="force" data-d="-1">−</button><b id="v-force">2</b><button data-k="force" data-d="1">+</button><span class="pts" id="p-force"></span><small>ce que tu portes</small></div>
+   <div class="st"><label>🔋 Batterie</label><button data-k="batterie" data-d="-1">−</button><b id="v-batterie">2</b><button data-k="batterie" data-d="1">+</button><span class="pts" id="p-batterie"></span><small>avant de recharger</small></div>
+   <div class="st"><label>📡 Radio</label><button data-k="radio" data-d="-1">−</button><b id="v-radio">2</b><button data-k="radio" data-d="1">+</button><span class="pts" id="p-radio"></span><small>jusqu'où tu parles</small></div>
+   <div class="st"><label>Total</label><span id="tot">10 / 10</span><span id="msg"></span></div>
+  </div>
+ </div>
+</div></div>
+
+<div class="panel"><h2>2 · Empile tes blocs</h2>
+<div class="bar">
+ <button class="btn" id="ex1">📘 Exemple 1 : je me débrouille seul</button>
+ <button class="btn" id="ex2">📗 Exemple 2 : on s'entraide</button>
+ <button class="btn" id="ex3">📕 Exemple 3 : tous les défis</button>
+ <button class="btn" id="ex4">📡 Exemple 4 : la chaîne radio</button>
+ <button class="btn" id="ex5">⭐ Exemple 5 : un signal inventé</button>
+ <button class="btn" id="undo">↶ Annuler</button>
+ <button class="btn" id="vider">🗑 Tout effacer</button>
+ <span style="color:#51607f;font-size:13px">Glisse les blocs de gauche vers ton programme. Pour en enlever un : bouton ✕ ou glisse-le à gauche.</span>
+</div>
+<div id="ed">
+ <div id="pal"></div>
+ <div id="ws"><div class="hat">🏁 quand le match commence</div><div id="root"></div><div class="loop">↻ puis ton robot recommence tout en haut, encore et encore.</div></div>
+</div></div>
+
+<div class="panel" id="essai"><h2>3 · Teste sur ton terrain d'essai</h2>
+<div class="op"><button class="btn go" id="go_e" style="font-size:16px;padding:7px 18px;background:#7a4fe0;border-color:#7a4fe0">🧪 TESTER</button>
+ <span id="ocop"><label>Copains de démo</label> <select id="oc"><option>0</option><option selected>2</option><option>4</option></select></span>
+ <label><input type="checkbox" id="oa"> contre des rivaux</label>
+ <span><label>Terrain</label> <select id="ot"><option value="plaine">plaine</option><option value="hasard">hasard</option><option value="labyrinthe">labyrinthe</option><option value="salles">salles</option></select></span>
+ <span><label>Radio</label> <select id="or"><option value="normale">normale</option><option value="courte">courte</option><option value="silence">coupée</option></select></span>
+ <label><input type="checkbox" id="ol"> 🛰 liaison</label> <label><input type="checkbox" id="oj"> 🌫 brouillage</label> <label><input type="checkbox" id="ob"> 📡 balises</label>
+ <button class="btn hid" id="fin_e">Fermer</button></div>
+<div style="color:#41506e;font-size:14px" id="etx">Toi seul vois ce terrain. Teste autant de fois que tu veux, pendant que le prof prépare le match : regarde ce que pense ton robot et à qui il parle.</div>
+<div id="cadre"></div></div>
+
+<div class="panel"><h2>4 · Envoie <span id="h3t">ton robot</span></h2>
+<div class="bar"><button class="btn go off" id="send">▶ ENVOYER <span id="sendt">MON ROBOT</span></button>
+ <a class="btn" id="dlsuivi" href="/suivi" target="essaim_cockpit" style="text-decoration:none">🎮 Cockpit : suivre et piloter</a>
+ <span id="etat"></span></div>
+<div><span class="pastille" id="past"></span><span id="pres">Ton robot n'est pas encore dans le salon.</span>
+ <small style="color:#51607f"> — Tu peux modifier tes blocs et ré-envoyer à tout moment, même pendant un match : le robot change aussitôt de programme.</small></div>
+</div>
+
+<details><summary>🔬 Les essaims, un vrai sujet de recherche</summary><div class="in"><div class="savoir">
+<div><b>1 024 robots qui dessinent une étoile</b><br>En 2014, à Harvard, plus de mille petits robots, les Kilobots, ont formé des figures sans chef : chacun ne parle qu'à ses voisins.<br><i>Dans le jeu : le bloc « envoyer le signal … aux voisins ».</i></div>
+<div><b>Parler sans radio, comme les fourmis</b><br>Une fourmi laisse une odeur au sol, une autre la suit, et l'odeur s'efface peu à peu. Les chercheurs appellent cela la stigmergie.<br><i>Dans le jeu : « déposer une trace » et « suivre la trace ». Essaie avec la radio coupée !</i></div>
+<div><b>Trois règles pour un vol d'oiseaux</b><br>En 1987, Craig Reynolds imite un vol groupé avec trois règles : ne pas se cogner, aller dans le même sens, rester groupés. Il appelle ses oiseaux virtuels des « boids ».<br><i>Dans le jeu : « m'écarter des autres » et « rejoindre un coéquipier ».</i></div>
+<div><b>Se mettre d'accord sans chef</b><br>Si tous les robots ont les mêmes informations et appliquent la même règle, ils arrivent à la même décision sans même se parler.<br><i>Dans le jeu : « tenir la chaîne radio » : chacun trouve sa place tout seul.</i></div>
+<div><b>À quoi ça sert ?</b><br>Chercher des victimes après une catastrophe, surveiller une forêt, explorer là où il n'y a pas de réseau : si un robot tombe en panne, l'essaim continue.<br><i>Dans le jeu : que se passe-t-il si votre meilleur relais n'a plus de batterie ?</i></div>
+</div></div></details>
+
+<details><summary>🐍 Pour aller plus loin : programmer en Python (avancé)</summary><div class="in">
+<p>Si tu préfères écrire du vrai code Python : mets les deux fichiers dans le <b>même dossier</b>, ouvre <code>mon_robot.py</code> avec Thonny et lance-le (<b>Run</b>). Il utilise les mêmes réglages que ci-dessus.</p>
+<a class="dl" id="dlrobot" href="#">⬇ mon_robot.py</a> <a class="dl" href="/essaim.py">⬇ essaim.py</a>
+<div class="fiche"><div class="fiche">
+<h1>ESSAIM — le robot qui coopère</h1>
+<p><b>But :</b> toute l'équipe rapporte les caisses à la base avant la fin du temps. Seul, tu n'y arriveras pas : partage ce que tu vois, entraide-toi, répartis-vous les rôles.</p>
+
+<h2>1. Règle ton robot : 10 points exactement</h2>
+<table><tr><th>Réglage</th><th>1 à 5</th><th>À quoi ça sert</th></tr>
+<tr><td><b>vision</b></td><td>□□□□□</td><td>jusqu'où tu vois (le reste est dans le brouillard) : 3 à 7 cases</td></tr>
+<tr><td><b>vitesse</b></td><td>□□□□□</td><td>cases par seconde : de 2 (vitesse 1) à 4 (vitesse 5)</td></tr>
+<tr><td><b>force</b></td><td>□□□□□</td><td>ce que tu portes. Caisses : légère 2, moyenne 4, lourde 7. Les forces s'additionnent !</td></tr>
+<tr><td><b>batterie</b></td><td>□□□□□</td><td>énergie (1 case = 1 énergie). À zéro tu avances très lentement. Recharge dans la base.</td></tr>
+<tr><td><b>radio</b></td><td>□□□□□</td><td>portée : 6 à 18 cases. Les robots reliés partagent leur carte. Un message saute d'un robot à l'autre : il faut des relais pour aller loin.</td></tr></table>
+<p><b>Total des 5 réglages = 10.</b> Choisis un rôle : éclaireur, costaud, relais radio, porteur endurant… Et mets-vous d'accord dans l'équipe !</p>
+
+<h2>2. Le programme</h2>
+<pre>from essaim import *
+robot = Robot("MonNom", equipe="A", vision=2, vitesse=2, force=2, batterie=2, radio=2,
+              serveur="192.168.1.20")        # adresse donnée par le prof
+
+def decider(r):          # appelée à CHAQUE tour (4 fois par seconde)
+    r.explorer()         # une seule action par tour !
+
+robot.jouer(decider)</pre>
+
+<div class="two"><div>
+<h2>Actions (une par tour)</h2>
+<table><tr><td><code>r.avancer("N")</code></td><td>N haut · S bas · E droite · O gauche</td></tr>
+<tr><td><code>r.saisir()</code></td><td>attrape la caisse à côté de toi</td></tr>
+<tr><td><code>r.lacher()</code></td><td>lâche la caisse</td></tr>
+<tr><td><code>r.attendre()</code></td><td>ne rien faire (recharge dans la base)</td></tr>
+<tr><td><code>r.dire("texte")</code></td><td>message radio (en plus de l'action)</td></tr>
+<tr><td><code>r.signal("etoile")</code></td><td>signal avec ta position : etoile, triangle, rond, carre</td></tr>
+<tr><td><code>r.deposer_trace()</code></td><td>laisse une trace au sol</td></tr>
+<tr><td><code>r.noter("texte")</code></td><td>note visible sur ta page de suivi (pour comprendre ton robot)</td></tr></table>
+</div><div>
+<h2>Ce que tu sais</h2>
+<table><tr><td><code>r.x  r.y</code></td><td>ta position</td></tr>
+<tr><td><code>r.energie</code></td><td>ton énergie</td></tr>
+<tr><td><code>r.porte</code></td><td>vrai si tu tiens une caisse</td></tr>
+<tr><td><code>r.caisses</code></td><td>caisses connues (id, x, y, poids…)</td></tr>
+<tr><td><code>r.coequipiers</code></td><td>les amis joignables par radio</td></tr>
+<tr><td><code>r.messages</code></td><td>messages reçus : (qui, texte)</td></tr>
+<tr><td><code>r.signal_recu("etoile")</code></td><td>(x, y) de celui qui l'a envoyé, ou rien</td></tr>
+<tr><td><code>r.voisins  r.relie</code></td><td>nombre de voisins directs · relié à la base ?</td></tr></table>
+</div></div>
+
+<h2>Aides toutes prêtes</h2>
+<table><tr><td><code>r.explorer()</code></td><td>va vers la case inconnue la plus proche</td>
+<td><code>r.aller_vers(x, y)</code></td><td>un pas vers (x, y), en contournant les murs</td></tr>
+<tr><td><code>r.caisse_voisine()</code></td><td>la caisse juste à côté (ou rien)</td>
+<td><code>r.dans_base()</code></td><td>vrai si tu es dans ta base</td></tr></table>
+
+<h2>3. Porter une caisse lourde à plusieurs</h2>
+<ul><li>Chaque robot se place à côté de la caisse et fait <code>r.saisir()</code>.</li>
+<li>La caisse bouge si les robots qui <b>avancent dans la même direction</b> ont une force totale ≥ son poids.</li>
+<li>Il faut donc se mettre d'accord : qui appelle ? vers où va-t-on ? → utilise <code>r.dire(…)</code> et <code>r.messages</code>.</li></ul>
+
+<div class="box"><b>Défis :</b> ① rapporte ta première caisse seul ② aide un coéquipier à porter une caisse de 7 ③ invente un message radio que tout le monde comprend ④ trouve le meilleur rôle pour ton robot ⑤ battre le score des robots de démonstration du prof !</div>
+</div></div>
+</div></details>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+/* ───────────── définition des blocs ───────────── */
+const DIRS=[['N','⬆ haut'],['S','⬇ bas'],['E','➡ droite'],['O','⬅ gauche']];
+const SIG=[['etoile','⭐'],['triangle','🔺'],['rond','🔵'],['carre','🟩']];
+const DEF={
+ explorer:{c:'mv',p:['explorer 🔭']},
+ av:{c:'mv',p:['avancer vers',{sel:'d',o:DIRS}],init:{d:'E'}},
+ vcaisse:{c:'mv',p:['un pas vers la caisse',{sel:'m',o:[['proche','la plus proche'],['legere','légère la plus proche'],['blesse','le blessé le plus proche 🚑']]}],init:{m:'proche'}},
+ vbalise:{c:'mv',p:['un pas vers une balise 📡']},
+ vravit:{c:'mv',p:['un pas vers un ravitaillement 🔋']},
+ vbase:{c:'mv',p:['un pas vers la base 🏠']},
+ vappel:{c:'mv',p:["un pas vers l'appel à l'aide"]},
+ attendre:{c:'mv',p:['attendre / recharger 🔋']},
+ saisir:{c:'ca',p:['saisir la caisse à côté ✊']},
+ porter:{c:'ca',p:['pousser ma caisse vers la base 📦']},
+ activer:{c:'ca',p:['activer la balise (je suis dessus) 📡']},
+ lacher:{c:'ca',p:['lâcher la caisse']},
+ vcopain:{c:'mv',p:['un pas vers le coéquipier le plus proche']},
+ ecarter:{c:'mv',p:["m'écarter des autres ↔"]},
+ aide:{c:'ra',p:["appeler à l'aide 🆘"]},
+ dire:{c:'ra',p:['envoyer le signal',{sel:'m',o:SIG},{sel:'a',o:[['tous','à tout le réseau'],['voisins','aux voisins directs'],['role','à mon rôle']]}],init:{m:'etoile',a:'tous'}},
+ oublier:{c:'ra',p:['oublier le signal',{sel:'m',o:SIG}],init:{m:'etoile'}},
+ vsignal:{c:'ra',p:['un pas vers celui qui a envoyé',{sel:'m',o:SIG}],init:{m:'etoile'}},
+ maillon:{c:'ra',p:['tenir la chaîne radio 🛰']},
+ vantenne:{c:'ra',p:["un pas vers l'antenne 🛰"]},
+ depose:{c:'ra',p:['déposer une trace 🐜']},
+ strace:{c:'ra',p:['suivre la trace 🐜']},
+ penser:{c:'eq',p:['penser 💭',{txt:'s'}],init:{s:'je cherche des caisses'}},
+ si:{c:'co',k:'c1',p:['si',{slot:'c'},'alors']},
+ sinon:{c:'co',k:'c2',p:['si',{slot:'c'},'alors'],pp:['si',{slot:'c'},'alors … sinon'],mid:'sinon'},
+ rep:{c:'co',k:'c1',p:['répéter',{num:'n'},'fois'],init:{n:3}},
+ jusqu:{c:'co',k:'c1',p:["répéter jusqu'à",{slot:'c'}]},
+ porte:{k:'cond',p:['je porte une caisse']},
+ dansbase:{k:'cond',p:['je suis dans la base']},
+ voisine:{k:'cond',p:['une caisse est à côté']},
+ lourde:{k:'cond',p:['la caisse à côté est trop lourde']},
+ legere:{k:'cond',p:['je connais une caisse légère']},
+ connue:{k:'cond',p:['je connais une caisse']},
+ faible:{k:'cond',p:['ma batterie est faible']},
+ pleine:{k:'cond',p:['ma batterie est pleine']},
+ appel:{k:'cond',p:["j'ai reçu un appel à l'aide"]},
+ bloquee:{k:'cond',p:['ma caisse ne bouge pas']},
+ blesse:{k:'cond',p:['je connais un blessé 🚑']},
+ balise:{k:'cond',p:['je connais une balise à activer']},
+ surbalise:{k:'cond',p:['je suis sur une balise']},
+ ravit:{k:'cond',p:['je connais un ravitaillement 🔋']},
+ costaud:{k:'cond',p:['ma force est 3 ou plus 💪']},
+ recu:{k:'cond',p:["j'ai reçu le signal",{sel:'m',o:SIG}],init:{m:'etoile'}},
+ voisins:{k:'cond',p:["j'ai au moins",{num:'n',max:9},'voisins radio'],init:{n:2}},
+ relie:{k:'cond',p:['je suis relié à la base 📡']},
+ seul:{k:'cond',p:['je suis seul, hors réseau']},
+ antenne:{k:'cond',p:['il y a une antenne à relier 🛰']},
+ trace:{k:'cond',p:['je sens une trace 🐜']},
+ advers:{k:'cond',p:['je vois un adversaire 👀']},
+ non:{k:'cond',p:['non',{slot:'c'}]},
+ et:{k:'cond',p:[{slot:'c'},'et',{slot:'c2'}]},
+ ou:{k:'cond',p:[{slot:'c'},'ou',{slot:'c2'}]}
+};
+const CATS=[['Mouvement',0,['explorer','av','vcaisse','vbalise','vravit','vbase','vappel','vcopain','ecarter','attendre']],['Caisses',0,['saisir','porter','activer','lacher']],
+['📡 Communiquer',"Un signal veut dire ce que VOUS décidez.",['aide','dire','vsignal','oublier','maillon','vantenne','depose','strace']],['Contrôle',0,['si','sinon','rep','jusqu','penser']],
+['Conditions : robot','À glisser dans un « si ».',['porte','dansbase','faible','pleine','costaud','voisine','lourde','bloquee','surbalise']],['Conditions : équipe et radio',0,['appel','recu','voisins','relie','seul','trace','advers']],['Conditions : carte',0,['legere','connue','blesse','balise','ravit','antenne']],['Logique',0,['non','et','ou']]];
+
+/* ───────────── données ───────────── */
+let OK=false,prog=[],uid=1,drag=null,hist=[],sentName='',lastEl=null;
+const K=['vision','vitesse','force','batterie','radio'];
+const newV=()=>({vision:2,vitesse:2,force:2,batterie:2,radio:2});
+let V=newV(),MODE='normal',ROLES=[{nom:'Rôle 1',V,prog,n:10}],CUR=0,ROBMAX=10,LOGGED=false,CLOUD_T=null;
+const MODELES={eclaireur:{nom:'Éclaireur',V:{vision:4,vitesse:3,force:1,batterie:1,radio:1}},costaud:{nom:'Costaud',V:{vision:1,vitesse:2,force:4,batterie:2,radio:1}},relais:{nom:'Relais',V:{vision:1,vitesse:2,force:1,batterie:3,radio:3}},equilibre:{nom:'Équilibré',V:{vision:2,vitesse:2,force:2,batterie:2,radio:2}}};
+const make=t=>{const d=DEF[t],b=Object.assign({t,id:uid++},JSON.parse(JSON.stringify(d.init||{})));if(d.k==='c1'||d.k==='c2')b.a=[];if(d.k==='c2')b.b=[];return b};
+function has(b,id){if(b.id===id)return true;for(const k of['c','c2'])if(b[k]&&has(b[k],id))return true;for(const k of['a','b'])if(Array.isArray(b[k])&&b[k].some(x=>has(x,id)))return true;return false}
+function find(id){let res=null;
+ function cnd(o,k){const c=o[k];if(!c||res)return;if(c.id===id){res={obj:c,holder:o,key:k};return}cnd(c,'c');cnd(c,'c2')}
+ function lst(l){for(let i=0;i<l.length&&!res;i++){const b=l[i];if(b.id===id){res={obj:b,list:l,idx:i};return}cnd(b,'c');cnd(b,'c2');if(Array.isArray(b.a))lst(b.a);if(b.b)lst(b.b)}}
+ lst(prog);return res}
+function maxId(l){let m=0;(function r(b){if(b.id>m)m=b.id;['c','c2'].forEach(k=>b[k]&&r(b[k]));['a','b'].forEach(k=>Array.isArray(b[k])&&b[k].forEach(r))})({a:l,id:0});return m}
+function push(){hist.push(JSON.stringify(prog));if(hist.length>60)hist.shift()}
+function etatLocal(){ROLES[CUR].prog=prog;ROLES[CUR].V=V;return {v:2,mode:MODE,nom:$('nom').value,eq:$('eq').value,sentName,cur:CUR,roles:ROLES.map(r=>({nom:r.nom,V:r.V,prog:r.prog,n:r.n}))}}
+function save(){try{localStorage.setItem('essaim_eleve2',JSON.stringify(etatLocal()))}catch(e){}
+ if(LOGGED){clearTimeout(CLOUD_T);CLOUD_T=setTimeout(cloud,1500)}}
+function cloud(){if(!LOGGED||!ws||ws.readyState!==1)return;ws.send(JSON.stringify({t:'sauver',nom:$('nom').value.trim(),code:$('code').value,etat:etatLocal()}))}
+function setAcc(t,c){const e=$('accmsg');e.textContent=t;e.className=c||''}
+function applyEtat(e){if(!e||!Array.isArray(e.roles)||!e.roles.length)return;
+ MODE=e.mode==='expert'?'expert':'normal';if(MODE==='expert'||e.roles.length>1)JOUE_CAP=true;ROLES=e.roles.slice(0,3).map((r,i)=>({nom:r.nom||('Rôle '+(i+1)),V:Object.assign(newV(),r.V||{}),prog:Array.isArray(r.prog)?r.prog:[],n:+r.n||0}));
+ CUR=Math.min(e.cur||0,ROLES.length-1);prog=ROLES[CUR].prog;V=ROLES[CUR].V;uid=maxId(prog)+1;hist=[];sentName=e.sentName||'';
+ if(e.eq)$('eq').value=e.eq;render();drawTabs();refresh()}
+function selRole(i){ROLES[CUR].prog=prog;ROLES[CUR].V=V;CUR=i;prog=ROLES[i].prog;V=ROLES[i].V;hist=[];uid=maxId(prog)+1;drawTabs();render();refresh()}
+function drawTabs(){const T=$('tabs');T.innerHTML='';
+ ROLES.forEach((r,i)=>{const b=document.createElement('button');b.className='tab'+(i===CUR?' on':'');b.textContent=r.nom+' · '+r.n+' 🤖';b.onclick=()=>selRole(i);T.appendChild(b)});
+ if(ROLES.length<3){const b=document.createElement('button');b.className='btn';b.textContent='＋ ajouter un rôle';b.onclick=()=>{ROLES[CUR].prog=prog;ROLES[CUR].V=V;ROLES.push({nom:'Rôle '+(ROLES.length+1),V:newV(),prog:ex3(),n:0});selRole(ROLES.length-1);save()};T.appendChild(b)}
+ $('rnom').value=ROLES[CUR].nom;$('rn').textContent=ROLES[CUR].n;$('rdel').classList.toggle('hid',ROLES.length<2);
+ const tot=ROLES.reduce((a,r)=>a+r.n,0),tt=$('totR');tt.textContent=tot+' / '+ROBMAX;tt.className=tot>=1&&tot<=ROBMAX?'ok':''}
+function setMode(m){
+ if(m==='expert'&&MODE!=='expert'&&!JOUE_CAP){NORMAL={V,prog};if(ROLES.length===1&&ROLES[0].nom==='Rôle 1')essaimDepart();JOUE_CAP=true}
+ ROLES[CUR].prog=prog;ROLES[CUR].V=V;MODE=m;if(m==='normal'&&CUR!==0)selRole(0);
+ $('mNormal').classList.toggle('on',m==='normal');$('mExpert').classList.toggle('on',m==='expert');
+ $('rolesPanel').classList.toggle('hid',m!=='expert');$('ocop').classList.toggle('hid',m==='expert');$('h3t').textContent=m==='expert'?'ton essaim':'ton robot';$('sendt').textContent=m==='expert'?'MON ESSAIM':'MON ROBOT';
+ drawTabs();render();refresh();infoMode()}
+let JOUE_CAP=false,NORMAL=null;
+function infoMode(){const e=$('modeinfo');if(!salon){e.textContent='';return}const p=salon.cfg.mode==='expert'?'expert':'normal';
+ e.textContent=p===MODE?'':'⚠ Le prof a choisi le mode '+(p==='expert'?'CAPITAINE':'ÉQUIPIER')+" : ici tu peux t'entraîner, mais repasse dans ce mode pour envoyer."}
+function strip(b){const o={t:b.t};['n','d','m','s'].forEach(k=>{if(b[k]!==undefined)o[k]=b[k]});if(typeof b.a==='string')o.a=b.a;['c','c2'].forEach(k=>{if(b[k])o[k]=strip(b[k])});['a','b'].forEach(k=>{if(Array.isArray(b[k]))o[k]=b[k].map(strip)});return o}
+
+/* ───────────── affichage des blocs ───────────── */
+function parts(b,el,pal){
+ const d=DEF[b.t];
+ (pal&&d.pp||d.p).forEach(p=>{
+  if(typeof p==='string'){const s=document.createElement('span');s.textContent=p;el.appendChild(s)}
+  else if(pal){const s=document.createElement('span');s.textContent=p.sel?(p.o===SIG?'⭐▾':'▾'):p.num?String(d.init[p.num]):p.txt?'…':'';if(p.slot){s.className='cs';s.textContent='◇'}el.appendChild(s)}
+  else if(p.sel){const s=document.createElement('select');p.o.forEach(([v,l])=>{const o=document.createElement('option');o.value=v;o.textContent=l;if(b[p.sel]===v)o.selected=true;s.appendChild(o)});s.onchange=()=>{b[p.sel]=s.value;save()};noDrag(s,el);el.appendChild(s)}
+  else if(p.num){const s=document.createElement('input');s.type='number';s.min=1;s.max=p.max||50;s.value=b[p.num];s.onchange=()=>{b[p.num]=Math.max(1,Math.min(p.max||50,+s.value||1));s.value=b[p.num];save()};noDrag(s,el);el.appendChild(s)}
+  else if(p.txt){const s=document.createElement('input');s.type='text';s.maxLength=40;s.value=b[p.txt];s.oninput=()=>{b[p.txt]=s.value;save()};noDrag(s,el);el.appendChild(s)}
+  else if(p.slot)el.appendChild(slotEl(b,p.slot));
+ });
+}
+function noDrag(inp,host){const on=()=>{let h=host;while(h){if(h.draggable)h.draggable=false;h=h.parentElement&&h.parentElement.closest('[data-id]')}};
+ const off=()=>document.querySelectorAll('[data-id]').forEach(x=>x.draggable=true);inp.onfocus=on;inp.onblur=off;inp.onmousedown=e=>e.stopPropagation()}
+function xbtn(b){const x=document.createElement('button');x.className='x';x.textContent='✕';x.title='Enlever ce bloc';x.onclick=e=>{e.stopPropagation();suppr(b.id)};return x}
+function condEl(b){
+ const e=document.createElement('span');e.className='cond';e.draggable=true;e.dataset.id=b.id;
+ parts(b,e);e.appendChild(xbtn(b));
+ e.ondragstart=ev=>{ev.stopPropagation();drag={src:'ws',kind:'cond',id:b.id};ev.dataTransfer.setData('text/plain','c');setTimeout(()=>e.classList.add('dragging'),0)};
+ e.ondragend=endDrag;return e}
+function slotEl(owner,key){
+ const s=document.createElement('span');s.className='cs'+(owner[key]?' has':'');
+ if(owner[key])s.appendChild(condEl(owner[key]));else s.textContent='◇';
+ s.ondragover=e=>{if(drag&&drag.kind==='cond'){e.preventDefault();e.stopPropagation();s.classList.add('over')}};
+ s.ondragleave=()=>s.classList.remove('over');
+ s.ondrop=e=>{if(!drag||drag.kind!=='cond')return;e.preventDefault();e.stopPropagation();dropCond(owner.id,key)};
+ return s}
+function listEl(host,list,cont,key){
+ if(!list.length){const z=document.createElement('div');z.className='zn';z.textContent='glisse des blocs ici';
+  z.ondragover=e=>{if(drag&&drag.kind==='stack'){e.preventDefault();e.stopPropagation();z.classList.add('over')}};
+  z.ondragleave=()=>z.classList.remove('over');
+  z.ondrop=e=>{if(!drag||drag.kind!=='stack')return;e.preventDefault();e.stopPropagation();dropStack(cont,key,0)};
+  host.appendChild(z);return}
+ list.forEach((b,i)=>host.appendChild(blockEl(b,cont,key,i)));
+}
+function blockEl(b,cont,key,idx){
+ const d=DEF[b.t],w=document.createElement('div');w.className='w';
+ const e=document.createElement('div');e.className='blk '+d.c+(d.k?' ct':'');e.draggable=true;e.dataset.id=b.id;
+ if(d.k){
+  const hd=document.createElement('div');hd.className='hd';parts(b,hd);hd.appendChild(xbtn(b));e.appendChild(hd);
+  const inn=document.createElement('div');inn.className='in';listEl(inn,b.a,b.id,'a');e.appendChild(inn);
+  if(d.k==='c2'){const m=document.createElement('div');m.className='mid';m.textContent=d.mid;e.appendChild(m);const i2=document.createElement('div');i2.className='in';listEl(i2,b.b,b.id,'b');e.appendChild(i2)}
+  const ft=document.createElement('div');ft.className='ft';e.appendChild(ft);
+ }else{parts(b,e);e.appendChild(xbtn(b))}
+ e.ondragstart=ev=>{ev.stopPropagation();drag={src:'ws',kind:'stack',id:b.id};ev.dataTransfer.setData('text/plain','b');setTimeout(()=>e.classList.add('dragging'),0)};
+ e.ondragend=endDrag;
+ w.appendChild(e);
+ const after=ev=>{const r=w.getBoundingClientRect();return ev.clientY>r.top+r.height/2};
+ w.ondragover=ev=>{if(!drag||drag.kind!=='stack')return;ev.preventDefault();ev.stopPropagation();ind(w,after(ev))};
+ w.ondrop=ev=>{if(!drag||drag.kind!=='stack')return;ev.preventDefault();ev.stopPropagation();dropStack(cont,key,idx+(after(ev)?1:0))};
+ return w}
+function ind(w,after){if(lastEl&&lastEl!==w)lastEl.classList.remove('ib','ia');lastEl=w;w.classList.remove('ib','ia');w.classList.add(after?'ia':'ib');$('root').classList.remove('fin')}
+function clearInd(){if(lastEl)lastEl.classList.remove('ib','ia');lastEl=null;$('root').classList.remove('fin');document.querySelectorAll('.over').forEach(x=>x.classList.remove('over'));$('pal').classList.remove('trash')}
+function endDrag(){drag=null;clearInd();render()}
+function render(){const r=$('root');r.innerHTML='';listEl(r,prog,'root','');}
+
+/* ───────────── actions de l'éditeur ───────────── */
+function dropStack(cont,key,idx){
+ const d=drag;drag=null;clearInd();push();
+ const dst=cont==='root'?prog:find(cont).obj[key];
+ if(d.src==='pal'){dst.splice(idx,0,make(d.t))}
+ else{const f=find(d.id);if(!f||!f.list){hist.pop();render();return}
+  if(cont!=='root'&&has(f.obj,cont)){hist.pop();render();return}
+  f.list.splice(f.idx,1);if(f.list===dst&&f.idx<idx)idx--;dst.splice(idx,0,f.obj)}
+ render();save();}
+function dropCond(ownerId,key){
+ const d=drag;drag=null;clearInd();push();const owner=find(ownerId).obj;
+ if(d.src==='pal')owner[key]=make(d.t);
+ else{const f=find(d.id);if(!f||f.list||has(f.obj,ownerId)){hist.pop();render();return}f.holder[f.key]=null;owner[key]=f.obj}
+ render();save();}
+function suppr(id){const f=find(id);if(!f)return;push();if(f.list)f.list.splice(f.idx,1);else f.holder[f.key]=null;render();save()}
+function charge(p){push();prog=p;uid=maxId(p)+1;render();save()}
+$('undo').onclick=()=>{if(hist.length){prog=JSON.parse(hist.pop());uid=maxId(prog)+1;render();save()}};
+$('vider').onclick=()=>{if(!prog.length||confirm('Tout effacer ?'))charge([])};
+document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='z'&&!/INPUT|SELECT/.test((document.activeElement||{}).tagName||'')){e.preventDefault();$('undo').click()}});
+// zones de dépôt : fin de la pile, poubelle (palette)
+$('ws').ondragover=e=>{if(drag&&drag.kind==='stack'){e.preventDefault();if(!e.target.closest('.w')&&!e.target.closest('.zn')){if(lastEl){lastEl.classList.remove('ib','ia');lastEl=null}$('root').classList.add('fin')}}};
+$('ws').ondrop=e=>{if(!drag||drag.kind!=='stack')return;e.preventDefault();dropStack('root','',prog.length)};
+$('pal').ondragover=e=>{if(drag&&drag.src==='ws'){e.preventDefault();$('pal').classList.add('trash')}};
+$('pal').ondragleave=()=>$('pal').classList.remove('trash');
+$('pal').ondrop=e=>{if(drag&&drag.src==='ws'){e.preventDefault();const id=drag.id;drag=null;clearInd();suppr(id)}};
+// palette
+(function(){const P=$('pal');CATS.forEach(([titre,note,ids])=>{const h=document.createElement('h3');h.textContent=titre;P.appendChild(h);if(note){const n=document.createElement('div');n.className='aidebloc';n.textContent=note;P.appendChild(n)}
+ ids.forEach(t=>{const d=DEF[t],b={t,id:0},e=document.createElement(d.k==='cond'?'div':'div');e.className=d.k==='cond'?'cond':'blk '+d.c;e.draggable=true;parts(b,e,true);
+  e.ondragstart=ev=>{drag={src:'pal',kind:d.k==='cond'?'cond':'stack',t};ev.dataTransfer.setData('text/plain','p')};e.ondragend=()=>{drag=null;clearInd()};
+  if(d.k==='cond'){e.style.display='flex';e.style.marginBottom='5px';e.style.padding='3px 10px'}
+  if(d.k){/* blocs C : un petit trait dans la palette */}
+  P.appendChild(e)})})})();
+
+/* ───────────── exemples ───────────── */
+const B=(t,o)=>Object.assign({t,id:0},o||{}),C=t=>({t,id:0});
+const si=(c,a)=>B('si',{c,a}),sn=(c,a,b)=>B('sinon',{c,a,b}),non=c=>B('non',{c}),et=(c,c2)=>B('et',{c,c2}),ou=(c,c2)=>B('ou',{c,c2});
+function ids(l){let n=1;const g=c=>{c.id=n++;['c','c2'].forEach(k=>c[k]&&g(c[k]))};(function f(l){l.forEach(b=>{b.id=n++;['c','c2'].forEach(k=>b[k]&&g(b[k]));['a','b'].forEach(k=>Array.isArray(b[k])&&f(b[k]))})})(l);return l}
+function ex1(){const p=sn(C('porte'),[C('porter')],
+  [sn(ou(C('faible'),et(C('dansbase'),non(C('pleine')))),[sn(C('dansbase'),[C('attendre')],[C('vbase')])],
+    [sn(et(C('voisine'),non(C('lourde'))),[C('saisir')],[sn(C('legere'),[B('vcaisse',{m:'legere'})],[C('explorer')])])])]);return ids([p])}
+function ex2(){const p=sn(C('porte'),[si(C('bloquee'),[C('aide')]),C('porter')],
+  [sn(ou(C('faible'),et(C('dansbase'),non(C('pleine')))),[sn(C('dansbase'),[C('attendre')],[C('vbase')])],
+    [sn(C('voisine'),[C('saisir')],[sn(C('appel'),[C('vappel')],[sn(C('legere'),[B('vcaisse',{m:'legere'})],[C('explorer')])])])])]);return ids([p])}
+function ex3(){const reste=sn(C('voisine'),[C('saisir')],[sn(et(C('appel'),C('costaud')),[C('vappel')],[sn(C('surbalise'),[C('activer')],[sn(C('balise'),[C('vbalise')],[sn(C('blesse'),[B('vcaisse',{m:'blesse'})],[sn(C('legere'),[B('vcaisse',{m:'legere'})],[C('explorer')])])])])])]);
+ const bas=sn(ou(C('faible'),et(C('dansbase'),non(C('pleine')))),[sn(C('dansbase'),[C('attendre')],[sn(C('ravit'),[C('vravit')],[C('vbase')])])],[reste]);
+ return ids([sn(C('porte'),[si(C('bloquee'),[C('aide')]),C('porter')],[bas])])}
+const porte=reste=>ids([sn(C('porte'),[si(C('bloquee'),[C('aide')]),C('porter')],[reste])]);
+const nrj=reste=>sn(ou(C('faible'),et(C('dansbase'),non(C('pleine')))),[sn(C('dansbase'),[C('attendre')],[sn(C('ravit'),[C('vravit')],[C('vbase')])])],reste);
+const pEcl=()=>porte(nrj([sn(C('surbalise'),[C('activer')],[sn(C('balise'),[C('vbalise')],[sn(et(C('blesse'),non(C('lourde'))),[sn(C('voisine'),[C('saisir')],[B('vcaisse',{m:'blesse'})])],[C('explorer')])])])]));
+const pCos=()=>porte(nrj([sn(C('voisine'),[C('saisir')],[sn(C('appel'),[C('vappel')],[sn(C('legere'),[B('vcaisse',{m:'legere'})],[sn(et(C('connue'),C('costaud')),[B('vcaisse',{m:'proche'})],[C('explorer')])])])])]));
+const pRel=()=>porte(nrj([sn(C('antenne'),[C('maillon')],[sn(C('voisine'),[C('saisir')],[sn(C('legere'),[B('vcaisse',{m:'legere'})],[sn(C('appel'),[C('vappel')],[C('explorer')])])])])]));
+/* signal inventé : ⭐ = « j'ai trouvé une caisse trop lourde pour moi, venez ! » */
+const ex5=()=>porte(nrj([si(C('lourde'),[B('dire',{m:'etoile',a:'tous'}),B('penser',{s:'⭐ venez, elle est trop lourde !'})]),sn(C('voisine'),[C('saisir')],[sn(B('recu',{m:'etoile'}),[B('vsignal',{m:'etoile'})],[sn(C('legere'),[B('vcaisse',{m:'legere'})],[C('explorer')])])])]));
+const PROGS={eclaireur:pEcl,costaud:pCos,relais:pRel};
+$('ex4').onclick=()=>charge(pRel());$('ex5').onclick=()=>charge(ex5());
+$('ex1').onclick=()=>charge(ex1());$('ex2').onclick=()=>charge(ex2());$('ex3').onclick=()=>charge(ex3());
+
+/* ───────────── réglages ───────────── */
+function refresh(){let t=0;K.forEach(k=>{t+=V[k];$('v-'+k).textContent=V[k];$('p-'+k).textContent='■'.repeat(V[k])+'□'.repeat(5-V[k])});
+ const tt=$('tot');tt.textContent=t+' / 10';tt.className=t===10?'ok':'';
+ const nom=$('nom').value.trim();let msg='';
+ if(MODE==='expert'){ROLES[CUR].prog=prog;ROLES[CUR].V=V;
+  const tr=ROLES.reduce((a,r)=>a+r.n,0),bad=ROLES.findIndex(r=>r.n>0&&Object.values(r.V).reduce((a,b)=>a+b,0)!==10);
+  OK=nom.length>0&&tr>=1&&tr<=ROBMAX&&bad<0;
+  msg=!nom?'écris ton nom':tr<1?'mets au moins 1 robot dans un rôle':tr>ROBMAX?'trop de robots : '+ROBMAX+' au maximum':bad>=0?'rôle « '+ROLES[bad].nom+' » : il faut exactement 10 points':'';
+  drawTabs()}
+ else{OK=t===10&&nom.length>0;msg=t>10?'trop de points : enlève-en '+(t-10):t<10?'il reste '+(10-t)+' point(s) à placer':nom?'':'écris ton nom'}
+ $('msg').textContent=msg;
+ $('send').classList.toggle('off',!OK);
+ const q=new URLSearchParams({nom:nom||'MonNom',equipe:$('eq').value});K.forEach(k=>q.set(k,V[k]));
+ const a=$('dlrobot');a.href='/mon_robot.py?'+q;a.classList.toggle('off',!(t===10&&nom.length>0));$('dlsuivi').href='/suivi?nom='+encodeURIComponent(nom);presence();save()}
+document.querySelectorAll('.st button').forEach(b=>b.onclick=()=>{const k=b.dataset.k;V[k]=Math.max(1,Math.min(5,V[k]+ +b.dataset.d));refresh()});
+$('mNormal').onclick=()=>setMode('normal');$('mExpert').onclick=()=>setMode('expert');
+$('rnom').oninput=()=>{ROLES[CUR].nom=$('rnom').value||('Rôle '+(CUR+1));drawTabs();save()};
+$('rminus').onclick=()=>{ROLES[CUR].n=Math.max(0,ROLES[CUR].n-1);refresh()};
+$('rplus').onclick=()=>{const tr=ROLES.reduce((a,r)=>a+r.n,0);if(tr<ROBMAX)ROLES[CUR].n++;refresh()};
+$('rdel').onclick=()=>{if(ROLES.length<2||!confirm('Supprimer le rôle « '+ROLES[CUR].nom+' » ?'))return;ROLES.splice(CUR,1);CUR=Math.min(CUR,ROLES.length-1);prog=ROLES[CUR].prog;V=ROLES[CUR].V;hist=[];uid=maxId(prog)+1;render();drawTabs();refresh()};
+$('rmod').onchange=()=>{const v=$('rmod').value,m=MODELES[v];$('rmod').value='';if(!m)return;Object.assign(V,m.V);ROLES[CUR].nom=m.nom;if(PROGS[v]&&(!prog.length||confirm('Remplacer aussi le programme de ce rôle par le programme « '+m.nom+' » ?')))charge(PROGS[v]());refresh()};
+function essaimDepart(){ROLES=[['eclaireur',3],['costaud',4],['relais',3]].map(([k,n])=>({nom:MODELES[k].nom,V:Object.assign({},MODELES[k].V),prog:PROGS[k](),n}));let t=10;while(t-->0&&ROLES.reduce((a,x)=>a+x.n,0)>ROBMAX)ROLES.reduce((a,b)=>b.n>a.n?b:a).n--;CUR=0;prog=ROLES[0].prog;V=ROLES[0].V;hist=[];uid=maxId(prog)+1}
+$('login').onclick=()=>{const nom=$('nom').value.trim(),code=$('code').value;
+ if(!nom)return setAcc('Écris ton nom.','ko');if(!/^\d{4}$/.test(code))return setAcc('Ton code doit avoir exactement 4 chiffres.','ko');
+ if(!ws||ws.readyState!==1)return setAcc('Pas de connexion au serveur…','ko');ws.send(JSON.stringify({t:'login',nom,code}))};
+$('nom').oninput=refresh;$('eq').onchange=refresh;
+
+/* ───────────── connexion au serveur ───────────── */
+let ws=null,salon=null,modeProf=null;
+let CLE='';try{CLE=localStorage.getItem('essaim_cle')||'';if(!CLE){CLE=Array.from(crypto.getRandomValues(new Uint8Array(12)),x=>x.toString(16).padStart(2,'0')).join('');localStorage.setItem('essaim_cle',CLE)}}catch(e){CLE=CLE||('x'+Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2))}
+function surSalon(m){salon=m;const N=m.cfg.noms||{},q=$('eq');[...q.options].forEach(o=>{o.value=o.value||o.textContent;o.textContent=N[o.value]||o.value});q.parentElement.classList.toggle('hid',m.cfg.equipes!==2||(m.cfg.mode==='expert'&&m.cfg.format==='tournoi'));
+ $('rmaxt').textContent=m.rpj||10;if(m.rpj&&m.rpj!==ROBMAX){ROBMAX=m.rpj;refresh()}
+ if(modeProf!==m.cfg.mode){modeProf=m.cfg.mode;if(MODE!==modeProf)setMode(modeProf)}infoMode();
+ const nom=$('nom').value.trim(),moi=nom&&(MODE==='expert'?(m.joueurs||[]).find(x=>x.nom===nom):m.robots.find(x=>x.nom===nom&&x.conn));
+ const T=m.cfg.mode==='expert'&&m.cfg.format==='tournoi'&&m.tour&&!m.tour.fini?m.tour.ms[m.tour.i]:null,joue=moi&&(!T||T[0]===nom||T[1]===nom);
+ $('ban').style.display=m.phase==='jeu'&&moi?'flex':'none';if(moi){$('bantx').textContent=joue?'🚀 Le match est lancé !'+(m.cfg.pilote?' Pilote tes robots en direct :':' Suis tes robots :'):'🏆 Duel en cours : '+T[0]+' contre '+T[1]+'. Regarde comment ils jouent :';$('banA').href=$('dlsuivi').href}
+ presence()}
+function connect(){
+ ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/');
+ ws.onopen=()=>ws.send(JSON.stringify({t:'hello',cle:CLE}));
+ ws.onmessage=ev=>{let m;try{m=JSON.parse(ev.data)}catch(e){return}
+  if(m.t==='salon')surSalon(m);
+  else if(m.t==='essai_ok'){const c=$('cadre');c.innerHTML='';const f=document.createElement('iframe');f.src='./page.html?u=/suivi&essai=1&nom='+encodeURIComponent($('nom').value.trim());c.appendChild(f);$('fin_e').classList.remove('hid');$('go_e').textContent='🔄 RELANCER AVEC MON PROGRAMME'}
+  else if(m.t==='bloc_ok'){sentName=m.nom;save();const e=$('etat');e.className='ok';e.textContent=m.note||(m.maj?'✔ Programme mis à jour !':(m.expert?'✔ '+(m.robots||'Tes')+' robots envoyés !':'✔ Robot envoyé !'));if(m.nom!==$('nom').value.trim())e.textContent+=' (nom : '+m.nom+')'}
+  else if(m.t==='compte'){LOGGED=true;
+   if(m.nouveau){setAcc('✔ Compte « '+m.nom+' » créé : ton travail est maintenant sauvegardé dans ce navigateur. Note ton code !','ok');cloud()}
+   else if(m.etat){applyEtat(m.etat);LOGGED=true;setAcc('✔ Bienvenue '+m.nom+' ! Ton travail a été rechargé.','ok');setMode(MODE);try{localStorage.setItem('essaim_eleve2',JSON.stringify(etatLocal()))}catch(e){}}
+   else{setAcc('✔ Compte ouvert (rien de sauvegardé pour l\'instant).','ok');cloud()}}
+  else if(m.t==='sauve'){const d=new Date();setAcc('💾 Sauvegardé à '+d.getHours()+':'+String(d.getMinutes()).padStart(2,'0'),'ok')}
+  else if(m.t==='err'){const e=$('etat'),a=/code|compte|Sauvegarde/i.test(m.m);if(a)setAcc('✖ '+m.m,'ko');else{e.className='ko';e.textContent='✖ '+m.m}}};
+ ws.onclose=()=>{ws=null;setTimeout(connect,2000)};
+}
+const nomE=q=>salon&&salon.cfg.equipes===2?((salon.cfg.noms||{})[q]||q):'commune';
+function presence(){const nom=$('nom').value.trim();
+ if(MODE==='expert'){const j=salon&&nom?(salon.joueurs||[]).find(x=>x.nom===nom):null;$('past').className='pastille'+(j?' on':'');
+  $('pres').textContent=j?('Tes '+j.total+' robots « '+nom+' » sont dans le salon (équipe '+nomE(j.eq)+').'+(salon.phase==='jeu'?' Le match est en cours !':'')):'Tes robots ne sont pas encore dans le salon.';return}
+ let r=salon&&nom?salon.robots.find(x=>x.nom===nom&&x.conn):null;
+ $('past').className='pastille'+(r?' on':'');
+ $('pres').textContent=r?('Ton robot « '+nom+' » est dans le salon (équipe '+nomE(r.eq)+').'+(salon.phase==='jeu'?' Le match est en cours !':'')):'Ton robot n\'est pas encore dans le salon.'}
+$('send').onclick=()=>{
+ if(!OK)return;if(!ws||ws.readyState!==1){const e=$('etat');e.className='ko';e.textContent='✖ Pas de connexion au serveur… réessaie dans 2 secondes.';return}
+ const nom=$('nom').value.trim();$('etat').className='';$('etat').textContent='…';
+ if(MODE==='expert'){ROLES[CUR].prog=prog;ROLES[CUR].V=V;
+  ws.send(JSON.stringify({t:'expert',cle:CLE,nom,equipe:$('eq').value,roles:ROLES.map(r=>({nom:r.nom,stats:r.V,prog:r.prog.map(strip),n:r.n}))}));return}
+ ws.send(JSON.stringify({t:'bloc',cle:CLE,nom,equipe:$('eq').value,stats:V,prog:prog.map(strip),ancien:sentName&&sentName!==nom?sentName:undefined}))};
+$('go_e').onclick=()=>{if(!OK){const e=$('etat');e.className='ko';e.textContent='✖ '+($('msg').textContent||'vérifie tes réglages');$('etx').textContent='✖ '+($('msg').textContent||'Vérifie tes réglages.');return}
+ if(!ws||ws.readyState!==1){$('etx').textContent='✖ Pas de connexion au serveur… réessaie dans 2 secondes.';return}
+ $('etx').textContent='Toi seul vois ce terrain. Modifie tes blocs puis relance. Passe la souris sur un robot pour voir ce qu\'il pense et jusqu\'où il parle.';
+ ROLES[CUR].prog=prog;ROLES[CUR].V=V;const R=MODE==='expert'?ROLES:[{nom:'Robot',V,prog,n:1}];window.ROLES_ESSAI=R.filter(x=>x.n>0).map(x=>({nom:x.nom,n:x.n}));
+ ws.send(JSON.stringify({t:'essai',cle:CLE,mode:MODE,nom:$('nom').value.trim(),roles:R.map(x=>({nom:x.nom,stats:x.V,prog:x.prog.map(strip),n:x.n})),opt:{copains:+$('oc').value,adv:$('oa').checked,carte:$('ot').value,radio:$('or').value,defis:[['ol','liaison'],['oj','jam'],['ob','balises']].filter(x=>$(x[0]).checked).map(x=>x[1])}}))};
+$('fin_e').onclick=()=>{$('cadre').innerHTML='';$('fin_e').classList.add('hid');$('go_e').textContent='🧪 TESTER'};
+$('nom').addEventListener('input',()=>{if(LOGGED){LOGGED=false;setAcc('Nom modifié : ré-ouvre ton compte pour continuer à sauvegarder.','')}});
+$('code').addEventListener('keydown',e=>{if(e.key==='Enter')$('login').click()});
+
+/* ───────────── démarrage ───────────── */
+try{const s=JSON.parse(localStorage.getItem('essaim_eleve2')||'null');
+ if(s&&s.roles){$('nom').value=s.nom||'';applyEtat(s)}
+ else{const o=JSON.parse(localStorage.getItem('essaim_blocs')||'null');   // ancienne version : on récupère le programme
+  if(o){prog=o.prog||[];ROLES[0].prog=prog;K.forEach(k=>{if(o.V&&o.V[k])V[k]=o.V[k]});$('nom').value=o.nom||'';$('eq').value=o.eq||'A';sentName=o.sentName||'';uid=maxId(prog)+1}}}catch(e){}
+if(!prog.length){prog=ex1();ROLES[CUR].prog=prog;uid=maxId(prog)+1}
+render();setMode(MODE);connect();
+</script><style>#dlrobot{display:none!important}#arene_b{position:fixed;right:18px;bottom:18px;z-index:60;font:700 17px Orbitron,system-ui,sans-serif;padding:14px 22px;border-radius:14px;border:0;background:#ff3ea5;color:#fff;cursor:pointer;box-shadow:0 6px 24px #000a}</style><button id="arene_b">🏟 L'ARÈNE</button><script>document.getElementById("arene_b").onclick=()=>PONT.ouvre("/","L'arène")</script></body></html>

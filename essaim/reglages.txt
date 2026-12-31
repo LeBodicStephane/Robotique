@@ -1,0 +1,19 @@
+BOUCLES = []
+J = charge(SOURCE_JEU, 'essaim', BOUCLES)
+
+class Ecran(J.Peer):
+    def __init__(self, vers): super().__init__(None); self.vers = vers; self.prof = True
+    def send_text(self, t, droppable=False): self.alive and self.vers(t)
+ECRANS = {}
+def ws_ouvre(i, x, vers): ECRANS[i] = p = Ecran(vers); J.S.viewers.append(p)
+def ws_recoit(i, x, vers):
+    if i in ECRANS: J.on_viewer_message(ECRANS[i], x)
+def ws_ferme(i, x, vers):
+    p = ECRANS.pop(i, None)
+    if p: p.alive = False; p in J.S.viewers and J.S.viewers.remove(p)
+J.charge_comptes(); J.S.bots or J.add_demo(5); tache(J.game_loop()); tache(J.essais_loop())
+class _H(J.http.server.BaseHTTPRequestHandler if hasattr(J, 'http') else http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        p = self.path.split('?')[0]; b = J.FILES['index.html'] if p in ('/', '/suivi') else J.FILES.get(p.lstrip('/'))
+        self.send_response(200 if b else 404); self.send_header('Content-Type', 'text/html; charset=utf-8' if p in ('/', '/suivi') else 'text/plain'); self.end_headers(); self.wfile.write((b or b'').replace(b"location.pathname==='/suivi'", b"QS.get('u')==='/suivi'").replace(b'https://fonts.googleapis.com', b'data:,').replace('<div class="adr">Les élèves ouvrent'.encode(), '<div class="adr" style="display:none">Les élèves ouvrent'.encode()))
+http.server.HTTPServer(('', 8765), _H)

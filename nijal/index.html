@@ -1,0 +1,36 @@
+<!doctype html><html lang="fr"><head><script src="../_moteur/pont.js"></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NIJAL — drone FPV</title><link rel="stylesheet" href="./style.css"></head><body>
+<header><div class="logo">NIJAL<small>DRONE FPV VIRTUEL</small></div>
+<nav><button data-tab="missions">🎯 Missions</button><button data-tab="free">🧩 Atelier libre</button><button data-tab="fly">🕹️ Pilotage</button><button data-tab="show">🎆 Spectacle</button></nav>
+<div class="sp"></div><span id="compClock" class="hidden"></span><span id="who" class="dim"></span><span id="wScore"></span><select id="qSel" title="Qualité des graphismes"><option value="auto">✨ Auto</option><option value="2">🌟 Belle</option><option value="1">⭐ Normale</option><option value="0">⚡ Rapide</option></select><button id="snd" title="Sons">🔇</button><a href="/aide" target="_blank"><button>❓ Aide</button></a></header>
+<div id="demoBar" class="hidden"></div>
+<main>
+<div class="view" id="vMissions"></div>
+<div class="view hidden" id="vWork">
+ <div id="wLeft"><div id="wBar">
+   <button id="run" class="go">▶ Lancer</button><span id="modeSw"><button id="bBlocs" class="on">🧩 Blocs</button><button id="bPy">🐍 Python</button></span><button id="stop">⏹ Remettre à zéro</button>
+   <select id="spd"><option value="0.5">× 0,5</option><option value="1" selected>× 1</option><option value="2">× 2</option><option value="4">× 4</option></select>
+   <span id="nblocks" class="dim"></span><span style="flex:1"></span>
+   <select id="showMode" class="showonly" title="Mode du spectacle"><option value="simple">🧸 Mode simple</option><option value="expert">🧠 Mode expert</option></select><select id="examples" class="hidden"></select><select id="musSel" class="showonly" title="Musique du spectacle"><option value="neon">🎵 Néon</option><option value="festnoz">🎵 Fest-noz</option><option value="epique">🎵 Épique</option><option value="reve">🎵 Rêve</option></select><select id="terrSel" class="hidden" title="Terrain"></select>
+   <button id="reset" title="Revenir au programme de départ">↺ Départ</button><button id="dl" title="Enregistrer ton programme dans un fichier (à garder ou à partager)">💾 Exporter</button><button id="ul" title="Charger un fichier de programme enregistré">📂 Charger</button><button id="dlHtml" class="showonly" title="Fabriquer un fichier HTML : ton spectacle se regarde dans n’importe quel navigateur, même à la maison">🌐 Spectacle HTML</button><input type="file" id="file" accept=".json,.nijal" class="hidden">
+ </div><div id="blockly"></div>
+ <div id="pyBox" class="hidden"><div id="pyMain"><pre id="pyGut" aria-hidden="true"></pre><div id="pyCol"><div id="pyHl"></div><pre id="pyCode" aria-hidden="true"></pre><textarea id="py" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-label="Python"></textarea></div></div>
+  <div id="pyErr" class="hidden"></div><details id="pyHelp"><summary>📖 Mémo Python</summary><div id="pyMemo"></div></details></div></div>
+ <div id="wRight"><div id="brief"></div>
+  <div id="stageBox"><canvas id="c3"></canvas><canvas id="o3" class="osd"></canvas><div id="result" class="panel hidden"></div>
+   <div id="fsBar"><button id="fsRun" class="go">▶ Lancer</button><button id="fsStop">⏹</button><button data-cam="chase">🎥</button><button data-cam="fpv">🥽</button><button data-cam="top">🗺</button><button data-cam="orbit">🔄</button><button data-cam="public" class="showonly">👥</button><button data-cam="film" class="showonly" title="Film : la caméra change de plan toute seule">🎬</button><select id="fsMe" class="showonly" title="Quel drone suivre"></select><button id="fsExit">✖ Quitter le plein écran</button></div></div>
+  <div id="camBar"><button data-cam="chase">🎥 Poursuite</button><button data-cam="fpv">🥽 FPV</button><button data-cam="top">🗺 Dessus</button><button data-cam="orbit">🔄 Tourner</button><button data-cam="public" class="showonly">👥 Public</button><button data-cam="film" class="showonly" title="Film : la caméra change de plan toute seule">🎬 Film</button><select id="meSel" class="showonly" title="Quel drone suivre"></select><button id="newMap">🎲 Autre terrain</button><button id="wFull" title="Voir la scène en plein écran (F)">⛶ Plein écran</button><span id="status"></span></div>
+ </div>
+</div>
+<div class="view hidden" id="vFly">
+ <div id="flyMenu"><h2>🕹️ Pilotage</h2><h3>👥 Course multijoueur</h3><div id="multi"></div><h3>🎨 Mon drone</h3><div id="skins"></div><h3>Mode de vol</h3><div id="modes"></div><h3>Jeux</h3><div id="games"></div><h3>Circuits (entraînement)</h3><div id="circuits"></div>
+  <h3>Commandes</h3><div class="keys" id="keys"></div></div>
+ <div id="flyMain"><div id="flyBox"><canvas id="cf"></canvas><canvas id="of" class="osd"></canvas><div id="flyRank" class="hidden"></div><div id="raceRes" class="hidden"></div></div>
+  <div id="camBar2" style="display:flex;gap:5px;padding:5px 8px;background:var(--pan);align-items:center"><button id="fRestart">⟲ Recommencer (Entrée)</button><button id="fCam">🎥 Caméra (C)</button><button id="fTherm" class="hidden">🌡 Thermique (T)</button><button id="fGo" class="go hidden">🚦 Départ !</button><button id="fAgain" class="go hidden">🔁 Revanche</button><button id="fLeave" class="hidden">✖ Quitter la course</button><button id="fFull">⛶ Plein écran</button><span id="fStatus" style="margin-left:auto;color:#ffe66b;font-size:13px"></span></div></div>
+</div>
+</main>
+<div id="login" class="overlay"><div class="panel"><span class="logo">NIJAL</span><div class="dim">École de pilotage de drones virtuels</div>
+ <input id="nm" maxlength="16" placeholder="Ton prénom (ou binôme)" autocomplete="off"><input id="cd" maxlength="4" inputmode="numeric" placeholder="Code secret à 4 chiffres" autocomplete="off">
+ <button id="enter" class="go" style="width:100%;font-size:17px;margin-top:6px">🚁 Entrer dans le hangar</button><div id="lerr" style="color:#ff9aac;margin-top:8px"></div>
+ <p class="dim" style="margin-top:8px">Première fois ? Invente un code et retiens-le : il protège ta progression.</p></div></div>
+<div id="freeze" class="overlay hidden">👀<br>Tous les yeux vers le tableau !</div>
+<script src="./blockly.js"></script><script src="./lang.js"></script><script src="./i18n.js"></script><script src="./common.bundle.js"></script><script src="./shared.js"></script><script src="./pyblocks.js"></script><script src="./student.js"></script></body></html>

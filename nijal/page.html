@@ -1,0 +1,6 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>…</title><script src="../_moteur/pont.js" data-parent="1"></script></head><body><script>
+if (window.parent === window) location.replace('./index.html');
+else { const q = new URLSearchParams(location.search), u = q.get('u') || '/'; q.delete('u'); q.delete('port'); fetch(u + (q.size ? '?' + q : '')).then(r => r.text()).then(t => {
+  t = t.replace(/(src|href)=(["'])\/([\w.\/-]+\.(?:js|css|svg|png|woff2))(\?[^"']*)?\2/g, '$1=$2./$3$2').replace(/<head[^>]*>/i, m => m + '<script>window.__rebranche()</' + 'script>');
+  document.open(); document.write(t); document.close(); }); }
+</script></body></html>
