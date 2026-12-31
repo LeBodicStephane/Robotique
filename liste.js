@@ -18,7 +18,7 @@ window.JEUX = [
   {"dossier": "ty-pak", "titre": "TY-PAK", "affiche": "ty-pak.jpg"},
   {"dossier": "yannig", "titre": "YANNIG", "affiche": "yannig.jpg"},
   {"dossier": "cyber-diwall", "titre": "CYBER DIWALL", "affiche": "cyber-diwall.jpg"},
-  {"dossier": "automates", "titre": "AUTOMATES", "affiche": "automates.jpg", "bientot": 1},
-  {"dossier": "ty-mor", "titre": "TY-MOR", "affiche": "ty-mor.jpg", "bientot": 1},
+  {"dossier": "automates", "titre": "AUTOMATES", "affiche": "automates.jpg"},
+  {"dossier": "ty-mor", "titre": "TY-MOR", "affiche": "ty-mor.jpg"},
   {"dossier": "penn-ar-galaxie", "titre": "PENN-AR-GALAXIE", "affiche": "penn-ar-galaxie.jpg", "bientot": 1}
 ];
