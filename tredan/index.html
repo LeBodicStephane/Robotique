@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="fr"><head><script src="../_moteur/pont.js"></script><meta charset="utf-8"><title>TREDAN — IDE Arduino</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="./s/logo.svg"><link rel="stylesheet" href="./s/tredan.css">
+</head><body>
+<div id="app">
+ <header id="top">
+  <div class="brand"><img src="./s/logo.svg" alt="">TREDAN</div>
+  <div class="menu" id="mFile"><button>Fichier ▾</button><div class="pop">
+    <div data-a="new">Nouveau programme</div><div data-a="save">Enregistrer (Ctrl+S)</div><div data-a="import">Importer un fichier (.ino, .tredan)…</div>
+    <div data-a="export-ino">Exporter en .ino</div><div data-a="export-tredan">Exporter en .tredan</div></div></div>
+  <div class="menu" id="mEx"><button>Exemples ▾</button><div class="pop" id="exlist"></div></div>
+  <button id="bVerify">✔ Vérifier</button>
+  <button id="bUpload" class="go">→ Téléverser</button>
+  <label class="pill">Carte <select id="board"></select></label>
+  <button id="bPort" class="pill">🔌 Choisir le port</button>
+  <span class="sp"></span>
+  <span class="pill" id="who" title="Cliquer pour changer de nom"><span class="dot" id="dot"></span><span id="whotxt">…</span></span>
+  <button id="bTheme" class="pill">☀/☾</button>
+ </header>
+ <main>
+  <section class="pane" id="left">
+   <div class="tabs"><div class="tab on" data-t="tp">🎓 TP guidés</div><div class="tab" data-t="progs">📁 Mes programmes</div></div>
+   <div class="tabc on" id="t-tp">
+     <select id="tpsel"></select>
+     <div class="bar2" style="margin-top:8px"><i id="tpbar" style="width:0"></i></div><div id="tpcount" style="font-size:12px;color:var(--mut);text-align:center"></div>
+     <ul class="steps" id="tpsteps"></ul>
+     <div class="tpbody" id="tpbody"></div>
+     <div class="fb" id="tpfb"></div>
+     <div class="row"><button id="tpPrev">◀</button><button id="tpHint">💡 Indice</button><button id="tpSol">Solution</button><button id="tpAct" class="go grow">Vérifier</button><button id="tpNext">▶</button></div>
+   </div>
+   <div class="tabc" id="t-progs">
+     <div class="row" style="margin-bottom:6px"><button id="pNew">＋ Nouveau</button><button id="pImp">Importer…</button><button id="pSave" class="go">Enregistrer</button></div>
+     <div style="color:var(--mut);font-size:12px;margin-bottom:6px">Mes programmes réalisés (clique pour ouvrir)</div>
+     <div class="plist" id="plist"></div>
+   </div>
+  </section>
+  <section id="mid">
+   <div id="edwrap"><div id="gut"></div><pre id="hl"></pre><textarea id="ta" spellcheck="false" wrap="off" autocapitalize="off" autocomplete="off"></textarea></div>
+   <div class="row" style="margin:-2px 0"><span style="color:var(--mut);font-size:12px">Éditeur :</span><button class="sm" id="edm">A−</button><button class="sm" id="edp">A+</button><span class="grow"></span><span id="title" class="pill"></span></div>
+   <div class="pane" id="bottom">
+    <div class="tabs"><div class="tab on" data-t="con">Console</div><div class="tab" data-t="mon">Moniteur série (carte)</div><div class="tab" data-t="sim">Série simulé</div></div>
+    <div class="tabc on con" id="t-con"></div>
+    <div class="tabc" id="t-mon">
+      <div class="row"><button id="monBtn">Ouvrir le moniteur</button><select id="baud"></select><button class="sm" id="monClr">Effacer</button></div>
+      <pre class="ser" id="monOut"></pre>
+      <div class="row"><input type="text" id="monIn" class="grow" placeholder="Message à envoyer à la carte…"><button id="monSend">Envoyer</button></div>
+    </div>
+    <div class="tabc" id="t-sim"><pre class="ser" id="simOut"></pre><div class="row"><input type="text" id="simIn" class="grow" placeholder="Envoyer un message au programme simulé…"><button id="simSend">Envoyer</button></div></div>
+   </div>
+  </section>
+  <section class="pane" id="right">
+   <div class="tabs"><div class="tab on" data-t="blocks">🧩 Blocs</div><div class="tab" data-t="circ">⚡ Câblage et courant</div><div class="tab" data-t="ia">🤖 Assistant IA</div></div>
+   <div class="tabc on" id="t-blocks" style="padding:6px">
+     <div class="row" style="margin-bottom:6px"><span style="color:var(--mut);font-size:12.5px" class="grow">🧩 Traduction automatique de ton programme (lecture seule)</span><button class="sm" id="bzm">−</button><button class="sm" id="bzp">+</button></div>
+     <div id="blocksc"></div>
+   </div>
+   <div class="tabc" id="t-circ" style="padding:6px">
+     <div class="ctl"><button id="cReset">⏮ Début</button><button id="cPlay" class="go">▶ Lecture</button><button id="cStep">⏭ Pas à pas</button>
+       <span class="sl">vitesse <button class="sm" id="spm">−</button><b id="spv">×1</b><button class="sm" id="spp">+</button> <input type="range" id="speed" min="1" max="40" value="4"></span><span class="grow"></span><button class="sm" id="czm">−</button><button class="sm" id="czp">+</button><button class="sm" id="cfit">Ajuster</button></div>
+     <div id="circsc" tabindex="0"></div>
+     <div class="row" id="sliders" style="margin-top:6px"></div>
+     <div id="cap"></div><div id="stat"></div>
+     <details id="cabl" style="display:none"><summary>📋 Câblage donné par Copilot</summary><div id="cablT"></div></details>
+   </div>
+   <div class="tabc" id="t-ia">
+     <div class="seg" id="iaSeg"><button class="on" data-v="1">① Ma demande</button><button data-v="2">② La réponse de Copilot</button></div>
+     <div class="iav on" id="iav1">
+      <div class="ia2">
+       <div class="col"><div class="row"><b class="grow">Mon matériel</b><span class="tagx" id="iaN">0</span></div>
+        <input type="text" id="iaQ" placeholder="🔎 Chercher…"><div class="chk" id="iaList"></div></div>
+       <div class="col">
+        <div class="box"><b>➕ Matériel qui n'est pas dans la liste</b>
+         <input type="text" id="hxNom" maxlength="70" placeholder="Son nom (ex. : capteur de couleur)">
+         <input type="text" id="hxBr" maxlength="160" placeholder="Ce qui est écrit dessus, ses broches…">
+         <div class="row"><label class="mut">Combien ? <input type="number" id="hxQ" min="1" max="20" value="1" style="width:52px"></label><span class="grow"></span><button class="go" id="hxAdd">Ajouter</button></div>
+         <div id="hxList"></div></div>
+        <b>Ce que je veux faire</b><textarea id="iaGoal" placeholder="Ex. : un feu qui passe au vert quand j'appuie sur le bouton…"></textarea>
+       </div></div>
+      <button class="go" id="iaGen">Fabriquer la demande pour Copilot</button>
+      <div id="iaOut" style="display:none"><textarea id="iaPrompt" readonly></textarea>
+       <div class="row"><button id="iaCopy" class="go">📋 Copier</button><a href="https://copilot.microsoft.com" target="_blank" rel="noopener"><button>Ouvrir Copilot ↗</button></a><span class="grow"></span><button id="iaTo2">J'ai la réponse →</button></div></div>
+     </div>
+     <div class="iav" id="iav2">
+      <b>Colle ici toute la réponse de Copilot</b><textarea id="iaResp" placeholder="Copie tout son message, avec le tableau de câblage et le programme."></textarea>
+      <button class="go" id="iaImp">Importer le programme dans l'éditeur</button><div id="iaDiff"></div>
+      <div class="box"><b>🔧 Ça ne marche pas comme prévu ?</b>
+       <input type="text" id="fxPb" maxlength="400" placeholder="Décris ce qui se passe (ex. : la LED reste éteinte)">
+       <div class="row"><span class="mut grow">Ton programme et les erreurs du compilateur sont ajoutés tout seuls.</span><button id="fxGo">Demander une correction</button></div></div>
+     </div>
+   </div>
+  </section>
+ </main>
+</div>
+<div id="modal"><div id="mbox"></div></div><div id="toast"></div>
+<input type="file" id="file" accept=".ino,.tredan,.txt,.cpp,.c,.h" style="display:none">
+<div class="login" id="login"><div class="card"><img src="./s/logo.svg" alt=""><h1>TREDAN</h1><p>L'IDE Arduino qui montre le courant.</p>
+ <p><input type="text" id="nameIn" placeholder="Ton prénom et ton nom" maxlength="40" style="width:260px;font-size:16px"></p><button class="go" id="nameGo" style="font-size:16px;padding:8px 24px">Entrer</button></div></div>
+<script src="./s/tredan.js"></script><script src="./s/ide.js"></script>
+</body></html>

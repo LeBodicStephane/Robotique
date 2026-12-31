@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="fr"><head><script src="../_moteur/pont.js"></script>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SUMO NÉON — Atelier du robot</title>
+<link rel="stylesheet" href="./style.css">
+<style>
+body{display:flex;flex-direction:column}
+#login{position:fixed;inset:0;z-index:50;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;background:radial-gradient(circle at 50% 30%,#2a0f55,#07040f 70%)}
+#login h1{font-size:min(14vw,120px);line-height:.95;text-align:center;animation:flick 4s infinite}
+#login h1 span{display:block;font-size:.42em;color:var(--cy);text-shadow:0 0 14px var(--cy)}
+@keyframes flick{0%,92%,100%{opacity:1}93%{opacity:.7}95%{opacity:1}97%{opacity:.5}}
+#login input{font-size:26px;text-align:center;width:min(86vw,420px);padding:12px;border-color:var(--cy)}
+#login .btn{font-size:22px;padding:12px 30px}
+header{display:flex;align-items:center;gap:14px;padding:6px 14px;background:linear-gradient(90deg,#1a0b3a,#0d0720);border-bottom:2px solid var(--line);flex:0 0 auto}
+.logo{font-family:Impact,sans-serif;font-size:24px;letter-spacing:.08em}
+.tabs{display:flex;gap:6px;margin-left:10px}
+.tab-btn{background:transparent;color:var(--mut);border:2px solid transparent;border-radius:10px 10px 0 0;padding:8px 16px;font-weight:800;font-size:15px;cursor:pointer;letter-spacing:.04em}
+.tab-btn.on{color:#fff;border-color:var(--cy);background:rgba(0,240,255,.12);box-shadow:0 0 14px rgba(0,240,255,.35)}
+.tab-btn:hover{color:#fff}
+.grow{flex:1}
+#me{font-weight:800}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--gr);box-shadow:0 0 8px var(--gr);margin-right:5px}
+.dot.off{background:var(--rd);box-shadow:0 0 8px var(--rd)}
+main{position:relative;flex:1;min-height:0}
+section.tab{position:absolute;inset:0;display:none;padding:12px;overflow:auto}
+section.tab.on{display:block}
+#banner{position:fixed;top:56px;left:50%;transform:translateX(-50%);z-index:30;padding:8px 22px;border-radius:30px;font-weight:900;letter-spacing:.05em;background:linear-gradient(90deg,var(--mg),var(--or));box-shadow:0 0 24px var(--mg);display:none;animation:blink 1.2s infinite;cursor:pointer}
+#toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);z-index:60;display:flex;flex-direction:column;gap:6px;align-items:center;pointer-events:none}
+.toast{background:#1b0f3a;border:2px solid var(--cy);padding:9px 18px;border-radius:12px;font-weight:700;box-shadow:0 0 18px rgba(0,240,255,.5);animation:tin .25s}
+.toast.bad{border-color:var(--rd);box-shadow:0 0 18px rgba(255,43,74,.6)}
+@keyframes tin{from{transform:translateY(20px);opacity:0}}
+
+/* atelier */
+#t-atelier{display:none;grid-template-columns:310px 1fr;gap:14px}
+#t-atelier.on{display:grid}
+.pbox{aspect-ratio:1;width:100%;border-radius:14px;background:#0a0618;border:1.5px solid var(--line);overflow:hidden}
+.pbox canvas{width:100%;height:100%;display:block}
+.left{display:flex;flex-direction:column;gap:10px}
+.left input[type=text]{width:100%}
+.sw{display:flex;gap:6px;flex-wrap:wrap}
+.sw b{width:30px;height:30px;border-radius:50%;cursor:pointer;border:3px solid transparent;box-shadow:0 0 10px currentColor}
+.sw b.on{border-color:#fff;transform:scale(1.15)}
+.lbl{font-size:11px;letter-spacing:.14em;color:var(--cy);font-weight:800;margin:2px 0}
+.stat{display:flex;align-items:center;gap:8px;font-size:11px;font-weight:700;color:var(--mut)}
+.stat span{width:118px}
+.stat div{flex:1;height:9px;border-radius:5px;background:#0a0618;overflow:hidden;border:1px solid var(--line)}
+.stat i{display:block;height:100%;background:linear-gradient(90deg,var(--cy),var(--mg));transition:width .25s}
+.budget{display:flex;align-items:center;gap:10px;font-weight:900}
+.budget .bar{flex:1;height:16px;border-radius:9px;background:#0a0618;border:1.5px solid var(--line);overflow:hidden}
+.budget .bar i{display:block;height:100%;background:linear-gradient(90deg,var(--gr),var(--yl));transition:width .25s}
+.budget.over .bar i{background:var(--rd)}
+.right{display:flex;flex-direction:column;gap:12px;min-width:0}
+.presets{display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:8px}
+.pre{cursor:pointer;padding:8px 10px;border-radius:12px;background:var(--panel2);border:2px solid var(--line);transition:.12s}
+.pre:hover{border-color:var(--mg);transform:translateY(-2px)}
+.pre b{display:block;font-family:Impact,sans-serif;letter-spacing:.05em;font-size:15px}
+.pre small{color:var(--mut);font-size:11px;line-height:1.2;display:block}
+.slot h3{font-size:14px;color:var(--yl);margin:4px 0 6px}
+.opts{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px}
+.opt{cursor:pointer;padding:8px 10px;border-radius:12px;background:var(--panel);border:2px solid var(--line);position:relative}
+.opt:hover{border-color:var(--cy)}
+.opt.on{border-color:var(--gr);box-shadow:0 0 14px rgba(57,255,20,.5);background:#0f2a16}
+.opt.over{opacity:.38}
+.opt b{font-size:14px}
+.opt small{display:block;color:var(--mut);font-size:11px;line-height:1.25;margin-top:2px}
+.opt .c{position:absolute;right:8px;top:6px;background:var(--yl);color:#000;border-radius:10px;padding:0 7px;font-size:12px;font-weight:900}
+.opt .c.z{background:#444;color:#ccc}
+#save{font-size:12px;color:var(--mut)}
+
+/* programme */
+#t-prog{display:none;grid-template-columns:232px minmax(360px,1fr) 400px;gap:12px;padding:10px}
+#t-prog.on{display:grid}
+#pal{overflow:auto;padding:10px;border-radius:12px;background:var(--panel);border:1.5px solid var(--line)}
+#ws{overflow:auto;padding:10px;border-radius:12px;background:#0a0618 radial-gradient(circle,#1a1040 1px,transparent 1px) 0 0/22px 22px;border:1.5px solid var(--line)}
+.side{display:flex;flex-direction:column;gap:8px;min-height:0;overflow:auto}
+.amini{height:330px;flex:0 0 330px;border-radius:12px;overflow:hidden;border:1.5px solid var(--cy);box-shadow:0 0 16px rgba(0,240,255,.3);background:#000;position:relative}
+.amini canvas{display:block}
+.row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.row select{max-width:170px}
+.spd .btn{padding:3px 10px}
+
+/* arène */
+#t-arene{display:none;padding:0;flex-direction:column}
+#t-arene.on{display:flex}
+#abig{flex:1;min-height:0;position:relative;background:#000}
+#abig canvas{display:block}
+.bar2{display:flex;gap:10px;align-items:center;padding:8px 12px;background:#0d0720;border-top:2px solid var(--line);flex-wrap:wrap}
+#t-tournoi{padding:16px}
+#deflist{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:12px;margin-top:8px}
+.defi{background:linear-gradient(160deg,var(--panel2),var(--panel));border:2px solid var(--line);border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:7px}
+.defi.ok{border-color:var(--gr);box-shadow:0 0 14px rgba(57,255,20,.35)}
+.defi b{font-family:Impact,"Arial Black",sans-serif;font-weight:900;letter-spacing:.04em;font-size:19px}
+.defi p{margin:0;font-size:14px;line-height:1.4;flex:1}
+.defi details{font-size:12.5px;color:var(--mut)}.defi summary{cursor:pointer;color:var(--cy);font-weight:700}
+.vues{display:inline-flex;gap:4px;flex-wrap:wrap}.vues .btn{padding:3px 9px;font-size:12px}
+.pre canvas{width:100%;border-radius:9px;display:block;margin-bottom:5px}
+header .logo,.tab-btn,header .btn{white-space:nowrap}#net .mut{display:none}
+@media(max-width:1400px){.tab-btn{padding:8px 9px;font-size:13px}header{gap:8px;padding:6px 10px}.tabs{margin-left:2px;gap:3px}.logo{font-size:21px}}
+@media(max-width:1120px){header{flex-wrap:wrap}}
+label.ck{display:inline-flex;gap:6px;align-items:center;cursor:pointer;font-weight:700;font-size:14px}
+</style></head>
+<body>
+<div id="login">
+  <h1 class="neon-t">SUMO<span>NÉON ⚡ ARÈNE DES ROBOTS</span></h1>
+  <div style="color:var(--mut)">Construis ton robot, programme-le en blocs, et détruis tes adversaires !</div>
+  <input id="nm" type="text" maxlength="16" placeholder="Nom de ton robot" autocomplete="off">
+  <button class="btn pri" id="go">⚡ ENTRER DANS L'ARÈNE</button>
+  <div id="lerr" style="color:var(--rd);font-weight:700"></div>
+  <a href="/aide" target="_blank" style="color:var(--cy)">❓ Comment ça marche ?</a>
+</div>
+
+<header>
+  <div class="logo neon-t">SUMO NÉON</div>
+  <nav class="tabs">
+    <button class="tab-btn on" data-t="atelier">🛠 ATELIER</button>
+    <button class="tab-btn" data-t="prog">🧩 PROGRAMME</button>
+    <button class="tab-btn" data-t="defis">🎯 DÉFIS <span id="ndef"></span></button>
+    <button class="tab-btn" data-t="arene">🎥 ARÈNE</button>
+    <button class="tab-btn" data-t="tournoi">🏆 TOURNOI</button>
+  </nav>
+  <div class="grow"></div>
+  <span id="me"></span>
+  <select id="qsel" title="Qualité des graphismes" style="padding:4px 6px;font-size:13px"><option value="auto">✨ Auto</option><option value="belle">🌟 Belle</option><option value="normale">⭐ Normale</option><option value="rapide">⚡ Rapide</option><option value="2d">▫ 2D</option></select>
+  <button class="btn sm" id="snd" title="Activer / couper le son">🔇</button>
+  <a class="btn sm" href="/prof" style="text-decoration:none">🏆 ORGANISER</a>
+  <a class="btn sm" href="/aide" target="_blank" style="text-decoration:none">❓ AIDE</a>
+  <span id="net"><span class="dot"></span><span class="mut">connecté</span></span>
+</header>
+<div id="banner"></div>
+<main>
+  <section class="tab on" id="t-atelier">
+    <div class="left card">
+      <div class="pbox"><canvas id="portrait"></canvas></div>
+      <div><div class="lbl">NOM DU ROBOT</div><input id="rname" type="text" maxlength="16"></div>
+      <div><div class="lbl">COULEUR NÉON</div><div class="sw" id="sw"></div></div>
+      <div><div class="lbl">CRI DE VICTOIRE</div><input id="rcry" type="text" maxlength="32" placeholder="Ce que dit ton robot s'il gagne"></div>
+      <div id="stats"></div>
+      <div id="save">💾</div>
+    </div>
+    <div class="right">
+      <div class="card">
+        <div class="lbl">1 — CHOISIS UN MODÈLE (ou construis le tien juste en dessous)</div>
+        <div class="presets" id="presets"></div>
+      </div>
+      <div class="card">
+        <div class="budget" id="budget"><span>ÉQUIPEMENT</span><div class="bar"><i id="bi"></i></div><span id="bt"></span></div>
+        <div id="slots"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="tab" id="t-prog">
+    <div id="pal" class="pal"></div>
+    <div id="ws"></div>
+    <div class="side">
+      <div class="amini"><canvas id="cvMini"></canvas></div>
+      <div class="row" id="trainA"></div>
+      <div class="card" style="padding:8px 10px" id="tplcard">
+        <div class="lbl">EXEMPLES DE PROGRAMMES</div>
+        <div class="row"><select id="tpl"></select><button class="btn sm" id="tplgo">Charger</button></div>
+        <div class="mut" id="tpld" style="font-size:12px;margin-top:4px"></div>
+      </div>
+      <div class="card" style="padding:8px 10px">
+        <div class="lbl">💾 MES SAUVEGARDES</div>
+        <div class="row"><input id="slname" maxlength="24" placeholder="Nom de la sauvegarde" style="flex:1;min-width:0"><button class="btn sm go" id="slsave">Sauvegarder</button></div>
+        <div id="sllist" style="margin-top:4px;max-height:130px;overflow:auto"></div>
+        <div class="row" style="margin-top:4px"><button class="btn sm" id="slexp">⬇ Fichier</button><button class="btn sm" id="slimp">⬆ Ouvrir un fichier</button><input type="file" id="slfile" accept=".json,application/json" style="display:none"></div>
+      </div>
+      <div class="row">
+        <button class="btn sm" id="undo">↩ Annuler</button>
+        <button class="btn sm danger" id="clr">🗑 Tout effacer</button>
+        <span class="mut" id="cnt"></span>
+      </div>
+      <div class="mut" style="font-size:12px;line-height:1.35">💡 Glisse les blocs de gauche dans <b>AU DÉPART</b> ou <b>EN BOUCLE</b>. Lâche un bloc sur la palette pour le supprimer. Pendant l'essai, le bloc en cours brille !</div>
+    </div>
+  </section>
+
+  <section class="tab" id="t-defis"><div class="lbl">12 DÉFIS POUR APPRENDRE À PROGRAMMER TON ROBOT — ils utilisent ton robot et ton programme actuels</div><div id="deflist"></div></section>
+
+  <section class="tab" id="t-arene">
+    <div id="abig"><canvas id="cvBig"></canvas></div>
+    <div class="bar2" id="trainB"></div>
+  </section>
+
+  <section class="tab" id="t-tournoi"><div id="tour"></div></section>
+</main>
+<div id="toast"></div>
+
+<script src="./common.js"></script><script src="./audio.js"></script><script src="./arena.js"></script><script src="./three.js"></script><script src="./arena3d.js"></script><script src="./blocks.js"></script>
+<script>
+let reg, me, lob = null, ed, arMini, arBig, portrait, bigAllowTrain = true, trainMid = -1;
+let progVer = null, trainOpp = 'bot:chasseur', trainSpeed = 1, saveTimer = null, pending = {}, soundOn = false, showSensors = false;
+const PCOL = { toupie: '#00f0ff', dragon: '#ff6a00', foudre: '#a64dff', marteau: '#ffe600', forteresse: '#39ff14', catapulte: '#ff2bd6', assassin: '#ff2b4a' };
+const SLOTS = [['ch', '🧱 CHÂSSIS'], ['pr', '🛞 PROPULSION'], ['wp', '⚔️ ARME'], ['ar', '🛡️ BLINDAGE'], ['se', '📡 CAPTEUR']];
+
+function toast(msg, bad) { const t = h('div', { class: 'toast' + (bad ? ' bad' : '') }, msg); $('#toast').appendChild(t); setTimeout(() => t.remove(), bad ? 4500 : 2800); }
+function showTab(n) { $$('.tab-btn').forEach(b => b.classList.toggle('on', b.dataset.t === n)); $$('section.tab').forEach(s => s.classList.toggle('on', s.id === 't-' + n)); if (n === 'tournoi') drawTour(); if (n === 'defis') drawDefis(); }
+
+/* ---------- connexion ---------- */
+async function boot() {
+  reg = await loadRegistry();
+  const sid = localStorage.getItem('sumo_sid');
+  if (sid) { const r = await api('/api/join', { sid }); if (r.ok) { me = r.me; return start(); } localStorage.removeItem('sumo_sid'); }
+  $('#nm').focus();
+  const go = async () => {
+    const name = $('#nm').value.trim(); if (!name) { $('#lerr').textContent = 'Il faut un nom !'; return; }
+    const r = await api('/api/join', { name }); if (!r.ok) { $('#lerr').textContent = r.err || 'Erreur'; return; }
+    localStorage.setItem('sumo_sid', r.me.sid); me = r.me; start();
+  };
+  $('#go').onclick = go; $('#nm').onkeydown = e => { if (e.key === 'Enter') go(); };
+}
+function start() {
+  $('#login').style.display = 'none';
+  $$('.tab-btn').forEach(b => b.onclick = () => showTab(b.dataset.t));
+  buildAtelier(); buildProg(); buildSlots(); buildArenas(); drawDefis();
+  connect({ role: 'eleve', sid: me.sid, onMsg, onStatus: ok => { $('#net').innerHTML = ok ? '<span class="dot"></span><span class="mut">connecté</span>' : '<span class="dot off"></span><span style="color:var(--rd)">hors ligne…</span>'; } });
+  $('#snd').onclick = () => { soundOn = Sfx.enable(!soundOn); $('#snd').textContent = soundOn ? '🔊' : '🔇'; arBig.o.sound = arMini.o.sound = soundOn; };
+  $('#qsel').value = G3.Q.mode; $('#qsel').onchange = e => { G3.keep('sumo_q', e.target.value); location.href = location.pathname; };
+  G3.Q.slow = () => toast('🐢 Ce PC a du mal avec la 3D : choisis « ▫ 2D » en haut à droite, le jeu est le même.', true);
+  updateMe();
+}
+function updateMe() { $('#me').innerHTML = ''; $('#me').appendChild(h('span', { class: 'pill', style: 'color:' + me.color }, h('i', { style: 'background:' + me.color }), me.name)); }
+
+/* ---------- sauvegarde automatique ---------- */
+function save(fields) {
+  Object.assign(pending, fields); $('#save').textContent = '💾 …';
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    const body = Object.assign({ sid: me.sid }, pending); pending = {};
+    const r = await api('/api/save', body);
+    if (r.err) { toast(r.err, true); $('#save').textContent = '⚠️ pas enregistré'; }
+    else { $('#save').textContent = '💾 enregistré'; if (r.name && r.name !== me.name) { me.name = r.name; $('#rname').value = r.name; updateMe(); } }
+  }, 450);
+}
+
+/* ---------- sauvegardes de programmes ---------- */
+function drawSlots() {
+  const L = $('#sllist'); L.innerHTML = '';
+  if (!(me.slots || []).length) { L.appendChild(h('div', { class: 'mut', style: 'font-size:12px' }, 'Aucune sauvegarde pour l\'instant.')); return; }
+  me.slots.forEach(x => L.appendChild(h('div', { class: 'row', style: 'margin:2px 0;flex-wrap:nowrap' },
+    h('span', { style: 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', title: x.n }, '📄 ' + x.n + ' ', h('span', { class: 'mut' }, '(' + x.b + ' blocs)')),
+    h('button', { class: 'btn sm', onclick: () => loadSlot(x.n) }, 'Charger'),
+    h('button', { class: 'btn sm danger', onclick: async () => { if (!confirm('Supprimer « ' + x.n + ' » ?')) return; const r = await api('/api/slots', { sid: me.sid, op: 'del', name: x.n }); if (r.ok) { me.slots = r.slots; drawSlots(); } } }, '✕'))));
+}
+function applyProg(p) { ed.setProg(p); $('#cnt').textContent = '🧩 ' + ed.count() + ' blocs'; }
+async function loadSlot(n) {
+  if (ed.count() && !confirm('Charger « ' + n + ' » ? Ton programme actuel sera remplacé (sauvegarde-le avant si tu veux le garder).')) return;
+  const r = await api('/api/slots', { sid: me.sid, op: 'load', name: n });
+  if (r.err) return toast(r.err, true);
+  me.slots = r.slots; applyProg(r.prog); drawSlots(); toast('📂 « ' + n + ' » chargé');
+}
+function buildSlots() {
+  drawSlots();
+  $('#slsave').onclick = async () => {
+    const n = $('#slname').value.trim(); if (!n) { $('#slname').focus(); return toast('Donne un nom à ta sauvegarde !', true); }
+    const r = await api('/api/slots', { sid: me.sid, op: 'save', name: n, prog: ed.getProg() });
+    if (r.err) return toast(r.err, true);
+    me.slots = r.slots; $('#slname').value = ''; drawSlots(); toast('💾 « ' + n + ' » sauvegardé !');
+  };
+  $('#slname').onkeydown = e => { if (e.key === 'Enter') $('#slsave').click(); };
+  $('#slexp').onclick = () => {
+    const data = JSON.stringify({ sumo: 1, robot: me.name, prog: ed.getProg() }), a = h('a', { href: URL.createObjectURL(new Blob([data], { type: 'application/json' })), download: 'programme_' + me.name.replace(/[^\w-]+/g, '_') + '.json' });
+    document.body.appendChild(a); a.click(); a.remove();
+  };
+  $('#slimp').onclick = () => $('#slfile').click();
+  $('#slfile').onchange = async e => {
+    const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+    try {
+      const d = JSON.parse(await f.text()); if (!d || !d.prog) throw 0;
+      if (ed.count() && !confirm('Remplacer ton programme actuel par celui du fichier ?')) return;
+      ed.checkpoint(); applyProg(d.prog); save({ prog: ed.getProg() }); toast('📂 Programme chargé depuis le fichier');
+    } catch (err) { toast('Ce fichier n\'est pas un programme SUMO.', true); }
+  };
+}
+function setNoTpl(on) { $('#tplcard').style.display = on ? 'none' : ''; }
+
+/* ---------- ATELIER ---------- */
+function infoOf() { return { eq: me.eq, color: me.color, r: reg.catalog.ch[me.eq.ch].r, name: me.name }; }
+function buildAtelier() {
+  portrait = new Portrait($('#portrait'));
+  $('#rname').value = me.name; $('#rcry').value = me.cry;
+  $('#rname').oninput = e => { me.name = e.target.value || 'ROBOT'; updateMe(); save({ name: e.target.value }); };
+  $('#rcry').oninput = e => { me.cry = e.target.value; save({ cry: me.cry }); };
+  const sw = $('#sw'); reg.colors.forEach(c => { const b = h('b', { style: 'background:' + c + ';color:' + c, onclick: () => { me.color = c; save({ color: c }); refreshAtelier(); updateMe(); } }); sw.appendChild(b); });
+  const pr = $('#presets');
+  reg.presets.forEach(p => pr.appendChild(h('div', { class: 'pre', onclick: () => pickPreset(p) }, window.SUMO3D ? Bot3.thumb(p.eq, PCOL[p.id] || '#00f0ff', 220) : null, h('b', null, p.ico + ' ' + p.nom), h('small', null, p.desc), h('small', { style: 'margin-top:3px;color:#fff' }, eqIcons(reg, p.eq)))));
+  const sl = $('#slots');
+  SLOTS.forEach(([k, title]) => {
+    const box = h('div', { class: 'slot' }, h('h3', null, title)), o = h('div', { class: 'opts', id: 'o-' + k });
+    Object.keys(reg.catalog[k]).forEach(id => {
+      const it = reg.catalog[k][id];
+      o.appendChild(h('div', { class: 'opt', 'data-id': id, onclick: () => setPart(k, id) }, h('span', { class: 'c' + (it.cout ? '' : ' z') }, it.cout + ' pt'), h('b', null, it.ico + ' ' + it.nom), h('small', null, it.desc)));
+    });
+    box.appendChild(o); sl.appendChild(box);
+  });
+  refreshAtelier();
+}
+function sameAsTemplate(prog) {
+  const strip = p => JSON.stringify(p, (k, v) => k === '_i' ? undefined : v);
+  const s = strip(prog); return Object.values(reg.templates).some(t => strip(t.prog) === s);
+}
+function pickPreset(p) {
+  me.eq = Object.assign({}, p.eq); if (!me.cry || reg.presets.some(x => x.cry === me.cry)) { me.cry = p.cry; $('#rcry').value = p.cry; }
+  const f = { eq: me.eq, cry: me.cry };
+  if (ed && (ed.count() === 0 || sameAsTemplate(ed.getProg()))) { const t = reg.templates[p.prog]; if (t) { ed.setProg(t.prog); f.prog = ed.getProg(); } }
+  save(f); refreshAtelier(); toast('Modèle ' + p.nom + ' choisi !');
+}
+function setPart(k, id) {
+  const eq = Object.assign({}, me.eq); eq[k] = id;
+  if (eqCost(reg, eq) > reg.budget) { toast("Trop cher ! Retire un équipement ailleurs (max " + reg.budget + " points)", true); return; }
+  me.eq = eq; save({ eq }); refreshAtelier();
+}
+function refreshAtelier() {
+  const cost = eqCost(reg, me.eq);
+  $$('.sw b').forEach((b, i) => b.classList.toggle('on', reg.colors[i] === me.color));
+  SLOTS.forEach(([k]) => $$('#o-' + k + ' .opt').forEach(o => {
+    const id = o.dataset.id, t = Object.assign({}, me.eq); t[k] = id;
+    o.classList.toggle('on', me.eq[k] === id); o.classList.toggle('over', eqCost(reg, t) > reg.budget);
+  }));
+  $('#bi').style.width = Math.min(100, cost / reg.budget * 100) + '%'; $('#bt').textContent = cost + ' / ' + reg.budget + ' pts';
+  $('#budget').classList.toggle('over', cost > reg.budget);
+  const st = $('#stats'); st.innerHTML = ''; deriveStats(reg, me.eq).forEach(([n, v]) => st.appendChild(h('div', { class: 'stat' }, h('span', null, n), h('div', null, h('i', { style: 'width:' + Math.round(Math.min(1, v) * 100) + '%' })))));
+  portrait.set(infoOf());
+}
+
+/* ---------- PROGRAMME ---------- */
+function trainBar(host) {
+  const sel = h('select', { class: 'opp-sel', onchange: e => { trainOpp = e.target.value; $$('.opp-sel').forEach(s => s.value = trainOpp); } });
+  const spd = h('span', { class: 'spd row' }, [1, 2, 3].map(n => h('button', { class: 'btn sm sp' + (n === trainSpeed ? ' on' : ''), 'data-n': n, onclick: () => { trainSpeed = n; $$('.sp').forEach(b => b.classList.toggle('on', +b.dataset.n === n)); } }, '×' + n)));
+  host.append(h('button', { class: 'btn go', onclick: () => startTrain(host.id === 'trainB') }, '▶ ESSAI'), h('button', { class: 'btn danger sm', onclick: stopTrain }, '⏹'), h('span', { class: 'mut' }, 'contre'), sel, spd,
+    h('label', { class: 'ck' }, h('input', { type: 'checkbox', onchange: e => { showSensors = e.target.checked; $$('.cksens').forEach(c => c.checked = showSensors); arMini.setSensors(showSensors); arBig.setSensors(showSensors); } }), '👁 mes capteurs'));
+  host.querySelector('input[type=checkbox]').classList.add('cksens');
+}
+function fillOpps() {
+  const sels = $$('.opp-sel'); if (!sels.length) return;
+  const opts = reg.bots.map(b => ['bot:' + b.id, '🤖 ' + b.nom]);
+  if (lob) lob.players.filter(p => p.id !== me.pid).forEach(p => opts.push(['player:' + p.id, '🧑 ' + p.name]));
+  sels.forEach(s => { const cur = s.value || trainOpp; s.innerHTML = ''; opts.forEach(([v, l]) => s.appendChild(h('option', { value: v }, l))); s.value = opts.some(o => o[0] === cur) ? cur : 'bot:chasseur'; });
+  trainOpp = sels[0].value;
+}
+function buildProg() {
+  ed = new BlockEditor({ reg, palette: $('#pal'), workspace: $('#ws'), onChange: e => { $('#cnt').textContent = '🧩 ' + e.count() + ' blocs'; save({ prog: e.getProg() }); } });
+  ed.setProg(me.prog); $('#cnt').textContent = '🧩 ' + ed.count() + ' blocs';
+  const tpl = $('#tpl'); Object.keys(reg.templates).forEach(k => tpl.appendChild(h('option', { value: k }, reg.templates[k].nom)));
+  const sd = () => $('#tpld').textContent = reg.templates[tpl.value].desc; tpl.onchange = sd; sd();
+  $('#tplgo').onclick = () => { if (ed.count() && !confirm('Remplacer ton programme actuel par cet exemple ?')) return; ed.checkpoint(); ed.setProg(reg.templates[tpl.value].prog); save({ prog: ed.getProg() }); $('#cnt').textContent = '🧩 ' + ed.count() + ' blocs'; };
+  $('#undo').onclick = () => ed.undo(); $('#clr').onclick = () => { if (!ed.count() || confirm('Tout effacer ?')) ed.clear(); };
+  trainBar($('#trainA')); trainBar($('#trainB')); fillOpps();
+}
+async function startTrain(fromBig) {
+  if (fromBig) bigAllowTrain = true;
+  const r = await api('/api/train', { sid: me.sid, opp: trainOpp, speed: trainSpeed, prog: ed.getProg(), eq: me.eq, color: me.color, cry: me.cry });
+  if (!r.ok) toast('Impossible de lancer l\'essai', true);
+}
+async function stopTrain() { await api('/api/train_stop', { sid: me.sid }); ed.setRunning(-1); }
+
+/* ---------- DÉFIS ---------- */
+let defiId = null;
+function drawDefis() {
+  const L = $('#deflist'), done = me.defis || []; L.innerHTML = ''; $('#ndef').textContent = done.length + '/' + reg.defis.length;
+  reg.defis.forEach((d, i) => L.appendChild(h('div', { class: 'defi' + (done.includes(d.id) ? ' ok' : '') }, h('b', null, d.ico + ' ' + (i + 1) + '. ' + d.nom + (done.includes(d.id) ? ' ✔' : '')), h('p', null, d.txt), h('details', null, h('summary', null, '💡 Un indice'), d.aide),
+    h('button', { class: 'btn sm ' + (done.includes(d.id) ? '' : 'go'), onclick: () => runDefi(d.id) }, done.includes(d.id) ? '↻ Refaire' : '▶ Relever le défi'))));
+}
+async function runDefi(id) {
+  const r = await api('/api/defi', { sid: me.sid, id, prog: ed.getProg(), eq: me.eq, color: me.color, cry: me.cry });
+  if (r.err) return toast(r.err, true); defiId = id; bigAllowTrain = true; showTab('arene');
+}
+/* ---------- CAMÉRAS ---------- */
+const VUES = [['plateau', '🎥 Plateau'], ['tv', '📺 Télé'], ['robot', '🤖 Embarquée'], ['dessus', '⬆ Dessus']];
+let vueE = G3.store('sumo_vue_essai', 'plateau'), vueM = G3.store('sumo_vue_match', 'tv');
+function curKind() { return arBig && arBig.m && arBig.m.kind !== 'train' ? 'm' : 'e'; }
+function applyVue() { if (!arBig) return; arMini.setView(vueE); arBig.setView(curKind() === 'm' ? vueM : vueE); const v = curKind() === 'm' ? vueM : vueE; $$('.vues .btn').forEach(b => b.classList.toggle('on', b.dataset.v === (b.closest('.side') ? vueE : v))); }
+function setVue(v, mini) { if (!mini && curKind() === 'm') { vueM = v; G3.keep('sumo_vue_match', v); } else { vueE = v; G3.keep('sumo_vue_essai', v); } applyVue(); }
+function vueBar(mini) { return h('span', { class: 'vues' }, VUES.map(([v, l]) => h('button', { class: 'btn sm', 'data-v': v, title: l, onclick: () => setVue(v, mini) }, mini ? l.split(' ')[0] : l))); }
+
+/* ---------- ARÈNES ---------- */
+function buildArenas() {
+  arMini = new Arena($('#cvMini'), { mini: true, filter: m => m.kind === 'train', idle: 'Lance un ESSAI !', phrases: reg.phrases, catalog: reg.catalog });
+  arBig = new Arena($('#cvBig'), { filter: m => m.kind !== 'train' ? (m.robots.some(r => r.sid === me.pid) || !arBig.m || arBig.phase === 'end') : bigAllowTrain, idle: 'En attente du prochain combat…\nLance un ESSAI pour t\'entraîner !', phrases: reg.phrases, catalog: reg.catalog });
+  arMini.mine = arBig.mine = me.pid;
+  if (window.SUMO3D) { $('#trainA').appendChild(vueBar(true)); $('#trainB').appendChild(vueBar(false)); applyVue(); }
+}
+function drawTour() { if (lob) renderTournament($('#tour'), lob, { me: me.pid }); }
+
+function onMsg(m) {
+  if (m.k === 'lobby') {
+    lob = m; if (arBig) arBig.o.decor = arMini.o.decor = m.set.decor === 'auto' ? 'stade' : m.set.decor; fillOpps(); if ($('#t-tournoi').classList.contains('on')) drawTour();
+    const b = $('#banner'), lives = m.lives || [], mine = lives.find(l => l.ids.includes(me.pid));
+    const nxm = m.next && m.next.ms.find(x => x.ids.includes(me.pid));
+    if (mine) { b.style.display = 'block'; b.textContent = '⚡ TON COMBAT EST EN COURS ! Clique pour le voir'; b.onclick = () => showTab('arene'); }
+    else if (nxm && !lives.length) { const o = nxm.ids.filter(i => i !== me.pid).map(i => (m.players.find(p => p.id === i) || {}).name || '?'); b.style.display = 'block'; b.textContent = '🔥 TON PROCHAIN COMBAT : contre ' + (o.join(', ') || '?') + ' — prépare-toi !'; b.onclick = null; }
+    else if (m.next && !lives.length && m.tour && m.tour.kind !== 'elim') { b.style.display = 'block'; b.textContent = '😴 Tu te reposes pour la prochaine vague.'; b.onclick = null; }
+    else b.style.display = 'none';
+    setNoTpl(m.set.notpl);
+    if (progVer === null) progVer = m.set.prog_ver;
+    else if (m.set.prog_ver !== progVer) {
+      progVer = m.set.prog_ver;
+      api('/api/join', { sid: me.sid }).then(r => { if (r.ok) { me.slots = r.me.slots; drawSlots(); applyProg(r.me.prog); toast(r.me.prog.start.length + r.me.prog.loop.length ? '📂 Le prof a restauré ton programme' : '🧹 Le prof a effacé les programmes : à toi de programmer !'); } });
+    }
+    $('#me').title = m.set.locked ? 'Robots verrouillés par le prof' : '';
+    return;
+  }
+  if (m.k === 'mstart') {
+    if (m.kind === 'train') { trainMid = m.m; ed && ed.setRunning(-1); }
+    else if (m.robots.some(r => r.sid === me.pid)) { showTab('arene'); toast('⚡ TON COMBAT COMMENCE !'); }
+  }
+  if (m.k === 'f' && m.m === trainMid && m.ci !== undefined) ed.setRunning(m.ci);
+  if ((m.k === 'mend' || m.k === 'tstop') && m.m === trainMid) ed.setRunning(-1);
+  arMini.accept(m); arBig.accept(m);
+  if (m.k === 'mstart') { if (m.kind !== 'train') defiId = null; applyVue(); if (m.kind === 'train') { arMini.setSensors(showSensors); arBig.setSensors(showSensors); } }
+  if (m.k === 'mend' && m.res && m.res.defi) { const d = m.res.defi; me.defis = d.done; drawDefis(); toast((d.ok ? '🎯 ' : '❌ ') + d.why + (d.new ? ' (' + d.done.length + '/' + reg.defis.length + ')' : ''), !d.ok); }
+}
+boot();
+</script>
+</body></html>

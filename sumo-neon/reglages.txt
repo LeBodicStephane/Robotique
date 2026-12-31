@@ -1,0 +1,5 @@
+BOUCLES = ['world_loop', 'sse', 'saver', 'save_loop']
+J = charge(SOURCE_JEU, 'sumo', BOUCLES)
+J.start_server_thread(8000)
+J.GAME.settings.update(auto=True, gap=5)
+J.GAME.players or J.GAME.fill_bots(4)

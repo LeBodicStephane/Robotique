@@ -1,0 +1,5 @@
+BOUCLES = []
+import sys
+sys.argv = ['tredan', '--nobrowser']
+J = charge(SOURCE_JEU, 'tredan', BOUCLES)
+J.main()
