@@ -40,7 +40,7 @@ button:focus-visible,#jouer:focus-visible{outline:4px solid #fff6ea;outline-offs
 <header><h1></h1></header>
 <div id="scene" tabindex="-1" role="group" aria-label="Les affiches des jeux"></div>
 <footer><div class="act"><button id="g" aria-label="Affiche précédente"><svg viewBox="0 0 24 24"><path d="M15 4 7 12l8 8"/></svg></button><a id="jouer"></a><button id="d" aria-label="Affiche suivante"><svg viewBox="0 0 24 24"><path d="m9 4 8 8-8 8"/></svg></button></div><div id="fil"></div></footer>
-<script src="liste.js"></script>
+<script>document.write('<script src="liste.js?'+Date.now()+'"><\/script>')</script>
 <script>
 (async () => {
   const $ = s => document.querySelector(s), IM = /\.(png|jpe?g|webp|avif|gif)$/i, cle = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, ''), joli = s => s.replace(/_/g, ' '), esc = s => s.replace(/[&<>"]/g, c => '&#' + c.charCodeAt(0) + ';');
