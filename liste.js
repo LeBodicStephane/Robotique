@@ -9,6 +9,8 @@ window.JEUX = [
   {"dossier": "essaim", "titre": "ESSAIM", "affiche": "essaim.jpg"},
   {"dossier": "nijal", "titre": "NIJAL", "affiche": "nijal.jpg"},
   {"dossier": "mars-rover", "titre": "MARS ROVER", "affiche": "mars-rover.jpg"},
+  {"dossier": "moon-conquest", "titre": "MOON CONQUEST", "affiche": "moon-conquest.jpg"},
+  {"dossier": "stered", "titre": "STERED", "affiche": "stered.jpg"},
   {"dossier": "bionic", "titre": "BIONIC", "affiche": "bionic.jpg"},
   {"dossier": "stumm", "titre": "STUMM", "affiche": "stumm.jpg"},
   {"dossier": "tredan", "titre": "TREDAN", "affiche": "tredan.jpg"},
@@ -16,9 +18,10 @@ window.JEUX = [
   {"dossier": "ty-fur", "titre": "TY-FUR", "affiche": "ty-fur.jpg"},
   {"dossier": "ty-gwer", "titre": "TY-GWER", "affiche": "ty-gwer.jpg"},
   {"dossier": "ty-pak", "titre": "TY-PAK", "affiche": "ty-pak.jpg"},
+  {"dossier": "ty-atant", "titre": "TY-ATANT", "affiche": "ty-atant.jpg"},
   {"dossier": "yannig", "titre": "YANNIG", "affiche": "yannig.jpg"},
   {"dossier": "cyber-diwall", "titre": "CYBER DIWALL", "affiche": "cyber-diwall.jpg"},
   {"dossier": "automates", "titre": "AUTOMATES", "affiche": "automates.jpg"},
   {"dossier": "ty-mor", "titre": "TY-MOR", "affiche": "ty-mor.jpg"},
-  {"dossier": "penn-ar-galaxie", "titre": "PENN-AR-GALAXIE", "affiche": "penn-ar-galaxie.jpg", "bientot": 1}
+  {"dossier": "penn-ar-galaxie", "titre": "PENN-AR-GALAXIE", "affiche": "penn-ar-galaxie.jpg"}
 ];
