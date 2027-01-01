@@ -1,0 +1,40 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "galaxies": {
+      "$g": {
+        ".read": "auth != null && $g.length == 6",
+        "info": {
+          ".write": "auth != null && $g.length == 6 && !data.exists() && newData.exists()",
+          ".validate": "newData.hasChildren(['n', 'c']) && newData.child('n').isString() && newData.child('n').val().length <= 30 && newData.child('c').val() == now"
+        },
+        "joueurs": {
+          "$u": {
+            ".write": "auth != null && $u.beginsWith(auth.uid + '_') && $u.length < 60 && root.child('galaxies').child($g).child('info').exists()",
+            ".validate": "newData.hasChildren(['r', 't']) && newData.child('r').isString() && newData.child('r').val().length < 3000 && newData.child('t').val() == now"
+          }
+        },
+        "mondes": {
+          "$u": {
+            ".write": "auth != null && $u.beginsWith(auth.uid + '_') && $u.length < 60 && root.child('galaxies').child($g).child('info').exists()",
+            ".validate": "newData.isString() && newData.val().length < 600000"
+          }
+        },
+        "offres": {
+          "$o": {
+            ".write": "auth != null && root.child('galaxies').child($g).child('info').exists() && ((!data.exists() && newData.child('de').val().beginsWith(auth.uid + '_') && !newData.child('pris').exists() && !newData.child('paye').exists()) || (data.child('de').val().beginsWith(auth.uid + '_') && !newData.exists() && (!data.child('pris').exists() || data.child('paye').val() == true)))",
+            ".validate": "newData.hasChildren(['de', 'nom', 'monde', 'd', 'v']) && newData.child('nom').isString() && newData.child('nom').val().length <= 30 && newData.child('monde').isString() && newData.child('monde').val().length <= 30 && newData.child('d').isString() && newData.child('d').val().length < 80 && newData.child('v').isString() && newData.child('v').val().length < 80",
+            "pris": {
+              ".write": "auth != null && !data.exists() && newData.exists() && data.parent().child('de').exists() && !data.parent().child('de').val().beginsWith(auth.uid + '_')",
+              ".validate": "newData.child('par').val().beginsWith(auth.uid + '_') && newData.child('monde').isString() && newData.child('monde').val().length <= 30"
+            },
+            "paye": {
+              ".write": "auth != null && newData.val() == true && data.parent().child('de').val().beginsWith(auth.uid + '_') && data.parent().child('pris').exists()"
+            }
+          }
+        }
+      }
+    }
+  }
+}

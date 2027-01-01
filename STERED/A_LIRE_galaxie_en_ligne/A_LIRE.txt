@@ -1,0 +1,50 @@
+STERED : jouer chacun chez soi, dans la même galaxie
+====================================================
+
+GitHub affiche le site mais ne peut rien enregistrer. La galaxie est donc gardée
+dans une petite base en ligne gratuite de Google : Firebase (formule « Spark »,
+sans carte bancaire). À faire une seule fois, environ 10 minutes.
+
+1. Va sur https://console.firebase.google.com et crée un projet (nom : stered).
+   Google Analytics : pas besoin, décoche.
+
+2. Menu « Realtime Database » > Créer une base de données.
+   Emplacement : Belgique (europe-west1). Démarre en mode verrouillé.
+
+3. Dans cette base, onglet « Règles » : efface tout, colle le contenu du fichier
+   regles_firebase.json, puis Publier.
+   C'est ce fichier qui empêche un joueur de toucher au monde d'un autre.
+
+4. Menu « Authentication » > Commencer > onglet « Mode de connexion »
+   (Sign-in method) > Anonyme > Activer.
+   Personne ne crée de compte : chaque navigateur reçoit un numéro au hasard.
+
+5. Roue dentée > Paramètres du projet > Vos applications > icône </> (Web).
+   Donne un nom, sans cocher Hosting. Firebase affiche un bloc de réglages.
+   Recopie deux valeurs dans le fichier STERED/reseau.js, entre les guillemets :
+      apiKey       (commence par AIza...)
+      databaseURL  (https://stered-....europe-west1.firebasedatabase.app)
+   Si databaseURL n'y est pas, l'adresse est écrite en haut de la page de la base.
+
+6. Envoie le dossier STERED sur GitHub. À l'accueil du jeu, un cadre
+   « Jouer avec des copains » apparaît.
+
+Questions
+---------
+- La clé apiKey est visible sur GitHub : c'est normal, ce n'est pas un mot de passe.
+  GitHub peut t'envoyer une alerte. Ce sont les règles du point 3 qui protègent.
+- Ce qui est enregistré : surnom, nom de planète, monde, offres d'échange.
+  Pas de messagerie, pas d'adresse, pas de mot de passe.
+  Quiconque a le code d'une galaxie peut voir ses mondes et y entrer.
+- Avec tes élèves : des surnoms seulement, et vois avec ta direction avant
+  (les données sont chez Google, le RGPD s'applique).
+- Faire le ménage : dans la base, ouvre « galaxies » et supprime une galaxie.
+- Si tu laisses reseau.js vide, le jeu marche en solo, comme avant.
+- Les menus de Firebase changent parfois de place ; les noms, eux, bougent peu.
+
+
+A savoir
+--------
+- Chaque joueur peut avoir plusieurs mondes : chacun ajoute une planete dans la galaxie.
+- Il n'y a pas de page prof en ligne. Avec le code, toi aussi tu peux entrer et visiter.
+- Depuis la version 1.4, les regles ont change : recolle regles_firebase.json si tu avais deja configure.
