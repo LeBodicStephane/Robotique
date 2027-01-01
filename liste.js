@@ -23,6 +23,6 @@ window.JEUX = [
   {"dossier": "cyber-diwall", "titre": "CYBER DIWALL", "affiche": "cyber-diwall.jpg"},
   {"dossier": "automates", "titre": "AUTOMATES", "affiche": "automates.jpg"},
   {"dossier": "ty-mor", "titre": "TY-MOR", "affiche": "ty-mor.jpg"},
-  {"dossier": "triskell", "titre": "TRISKELL", "affiche": "triskell.jpg"},
+  {"dossier": "TRISKELL", "titre": "TRISKELL", "affiche": "TRISKELL.jpeg"},
   {"dossier": "penn-ar-galaxie", "titre": "PENN-AR-GALAXIE", "affiche": "penn-ar-galaxie.jpg", "bientot": 1}
 ];
