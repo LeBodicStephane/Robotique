@@ -1,5 +1,5 @@
 // Écrit par essayer_le_site.py. Tu peux changer les titres et l'ordre des lignes : ils seront gardés.
-window.TITRE = "Robotique";
+window.TITRE = "Robotique & Programmation";
 window.JEUX = [
   {"dossier": "robotig", "titre": "ROBOTIG", "affiche": "robotig.jpg"},
   {"dossier": "brech", "titre": "BREC'H", "affiche": "brech.jpg"},
@@ -23,5 +23,6 @@ window.JEUX = [
   {"dossier": "cyber-diwall", "titre": "CYBER DIWALL", "affiche": "cyber-diwall.jpg"},
   {"dossier": "automates", "titre": "AUTOMATES", "affiche": "automates.jpg"},
   {"dossier": "ty-mor", "titre": "TY-MOR", "affiche": "ty-mor.jpg"},
+  {"dossier": "triskell", "titre": "TRISKELL", "affiche": "triskell.jpg"},
   {"dossier": "penn-ar-galaxie", "titre": "PENN-AR-GALAXIE", "affiche": "penn-ar-galaxie.jpg", "bientot": 1}
 ];
